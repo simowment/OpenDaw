@@ -181,9 +181,29 @@ TransportBar::TransportBar(EditManager* editMgr, PatternManager* patterns,
     engineBtn_->setFocusPolicy(Qt::NoFocus);
     updateEngineButtonStyle();
 
+    // Shown only while no audio device runs: playback would be silent.
+    audioWarningBtn_ = new QToolButton(this);
+    audioWarningBtn_->setAccessibleName("No Audio Output");
+    audioWarningBtn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    audioWarningBtn_->setIcon(icons::glyphIcon(icons::materialIcons(16), icons::mi::Warning,
+                                               theme.recordArm, 16));
+    audioWarningBtn_->setText("No audio");
+    audioWarningBtn_->setFixedHeight(kRowHeight);
+    audioWarningBtn_->setFocusPolicy(Qt::NoFocus);
+    audioWarningBtn_->setCursor(Qt::PointingHandCursor);
+    audioWarningBtn_->setStyleSheet(
+        QString("QToolButton { background: transparent; color: %1; border: 1px solid %1; "
+                "border-radius: %2px; font-size: 10px; font-weight: bold; padding: 0 6px; }"
+                "QToolButton:hover { background: %3; }")
+            .arg(theme.recordArm.name())
+            .arg(theme.cornerRadius)
+            .arg(theme.surface.name()));
+    audioWarningBtn_->hide();
+    connect(audioWarningBtn_, &QToolButton::clicked, this, &TransportBar::audioSettingsRequested);
+
     connect(rtzBtn_,       &QPushButton::clicked, this, [this]() {
         if (!editMgr_ || !editMgr_->edit()) return;
-        editMgr_->transport().setPosition(tracktion::TimePosition::fromSeconds(0.0));
+        editMgr_->seek(tracktion::TimePosition::fromSeconds(0.0));
     });
     connect(stopBtn_,      &QPushButton::clicked, this, &TransportBar::onStop);
     connect(playBtn_,      &QPushButton::clicked, this, &TransportBar::togglePlay);
@@ -200,6 +220,7 @@ TransportBar::TransportBar(EditManager* editMgr, PatternManager* patterns,
     layout->addWidget(stopBtn_);
     layout->addWidget(playBtn_);
     layout->addWidget(recordBtn_);
+    layout->addWidget(audioWarningBtn_);
     layout->addWidget(makeSeparator());
 
     // ── Counter: bars|beats large, min:sec (or the playing pattern) underneath ──
@@ -409,6 +430,14 @@ TransportBar::TransportBar(EditManager* editMgr, PatternManager* patterns,
         recordBtn_->setChecked(true);
     }
 
+    // Playback stopped (or was refused) because no audio device runs.
+    connect(editMgr_, &EditManager::playbackBlocked, this, [this]() {
+        if (patternPlaying()) player_->stop();
+        playBtn_->setChecked(false);
+        recordBtn_->setChecked(editMgr_->edit() && editMgr_->transport().isRecording());
+        isRecording_ = recordBtn_->isChecked();
+    });
+
     connect(editMgr_, &EditManager::editChanged, this, [this]() {
         if (!editMgr_ || !editMgr_->edit()) return;
         double bpm = editMgr_->getBpm();
@@ -568,11 +597,30 @@ void TransportBar::togglePlay()
         // something else. onPlay handles the deferred loop and record state.
         onPlay();
     } else if (patternModeActive() && !t.isRecording()) {
-        player_->play(patterns_->currentPattern());
+        if (!refuseIfNoAudio())
+            player_->play(patterns_->currentPattern());
     } else {
         onPlay();
     }
     playBtn_->setChecked(t.isPlaying() || patternPlaying());
+}
+
+bool TransportBar::refuseIfNoAudio()
+{
+    const QString problem = editMgr_ ? editMgr_->audioOutputProblem() : QString();
+    if (problem.isEmpty())
+        return false;
+    setAudioWarning(problem);
+    emit statusMessage(problem, 10000);
+    return true;
+}
+
+void TransportBar::setAudioWarning(const QString& message)
+{
+    if (!audioWarningBtn_) return;
+    audioWarningBtn_->setVisible(!message.isEmpty());
+    audioWarningBtn_->setToolTip(message.isEmpty() ? QString()
+                                                   : message + QStringLiteral("\nClick to open Audio Settings."));
 }
 
 void TransportBar::stopAll()
@@ -596,6 +644,10 @@ void TransportBar::onPlay()
             recordBtn_->setChecked(false);
         }
     } else {
+        if (refuseIfNoAudio()) {
+            playBtn_->setChecked(false);
+            return;
+        }
         // If looping is on and playhead is before the loop region,
         // temporarily disable engine looping so playback starts from
         // the current position rather than jumping to loop start.
@@ -634,6 +686,10 @@ void TransportBar::onRecord()
     // Recording runs the song transport; a looping pattern would play over it.
     if (patternPlaying()) player_->stop();
     auto& t = editMgr_->transport();
+    if (!t.isRecording() && refuseIfNoAudio()) {
+        recordBtn_->setChecked(false);
+        return;
+    }
     editMgr_->toggleRecording();
     isRecording_ = t.isRecording();
     recordBtn_->setChecked(isRecording_);
@@ -801,7 +857,7 @@ void TransportBar::onBpmChanged(double bpm)
     double beatBefore = ts.toBeats(transport.getPosition()).inBeats();
     editMgr_->setBpm(bpm);
     auto newTime = ts.toTime(tracktion::BeatPosition::fromBeats(beatBefore));
-    transport.setPosition(newTime);
+    editMgr_->seek(newTime);
 }
 
 void TransportBar::onTimeSigNumChanged(int num)

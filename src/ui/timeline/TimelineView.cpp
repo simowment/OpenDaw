@@ -1,11 +1,15 @@
 #include "TimelineView.h"
+#include <QColorDialog>
 #include "engine/LooperEngine.h"
 #include "AutomationLaneItem.h"
 #include "AutomationLaneHeader.h"
 #include "AutomationPointItem.h"
 #include "utils/ThemeManager.h"
 #include "utils/IconFont.h"
+#include "engine/PatternManager.h"
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <QInputDialog>
+#include <QSettings>
 #include <QPushButton>
 #include <QGraphicsSceneDragDropEvent>
 #include <QGraphicsSceneMouseEvent>
@@ -25,6 +29,7 @@
 #include <QLineF>
 #include <QGuiApplication>
 #include <cmath>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -120,7 +125,8 @@ void TimelineScene::mousePressEvent(QGraphicsSceneMouseEvent* event)
             if (dynamic_cast<ClipItem*>(item) ||
                 dynamic_cast<AutomationPointItem*>(item) ||
                 dynamic_cast<AutomationLaneItem*>(item) ||
-                dynamic_cast<TakeLaneItem*>(item))
+                dynamic_cast<TakeLaneItem*>(item) ||
+                item->type() == PatternBlockItem::Type)
             { hitInteractive = true; break; }
         }
         backgroundDragCandidate_ = !hitInteractive;
@@ -197,7 +203,8 @@ void TimelineScene::mouseDoubleClickEvent(QGraphicsSceneMouseEvent* event)
             if (dynamic_cast<ClipItem*>(item) ||
                 dynamic_cast<AutomationPointItem*>(item) ||
                 dynamic_cast<AutomationLaneItem*>(item) ||
-                dynamic_cast<TakeLaneItem*>(item))
+                dynamic_cast<TakeLaneItem*>(item) ||
+                item->type() == PatternBlockItem::Type)
             { hitInteractive = true; break; }
         }
         if (!hitInteractive) {
@@ -217,7 +224,8 @@ void TimelineScene::contextMenuEvent(QGraphicsSceneContextMenuEvent* event)
         if (dynamic_cast<ClipItem*>(item) ||
             dynamic_cast<AutomationPointItem*>(item) ||
             dynamic_cast<AutomationLaneItem*>(item) ||
-            dynamic_cast<TakeLaneItem*>(item))
+            dynamic_cast<TakeLaneItem*>(item) ||
+            item->type() == PatternBlockItem::Type)
         { hitInteractive = true; break; }
     }
     if (!hitInteractive) {
@@ -291,6 +299,10 @@ TimelineView::TimelineView(EditManager* editMgr, QWidget* parent)
     addMidiBtn->setStyleSheet(cornerBtnStyle);
     connect(addMidiBtn, &QPushButton::clicked, this, [this]() {
         editMgr_->addMidiTrack();
+        // An empty channel track is hidden in the playlist (FL style): say where it went.
+        if (patternMgr_ && !showChannelTracks_)
+            emit statusMessage("Added a channel to the Channel Rack (F6). Channel tracks are hidden in the "
+                               "playlist; View > Show Channel Tracks shows them.", 6000);
     });
     cornerLayout->addWidget(addMidiBtn);
 
@@ -395,6 +407,32 @@ TimelineView::TimelineView(EditManager* editMgr, QWidget* parent)
     headerVLayout_->setSpacing(1);
     headerVLayout_->setAlignment(Qt::AlignTop);
 
+    // The pattern lanes' header always comes first (hidden without lanes).
+    patternLaneHeader_ = new PatternLaneHeader(headerContainer_);
+    patternLaneHeader_->setVisible(false);
+    headerVLayout_->addWidget(patternLaneHeader_);
+    connect(patternLaneHeader_, &PatternLaneHeader::laneMenuRequested,
+            this, [this](int lane, QPoint globalPos) {
+                double x = 0.0;
+                if (editMgr_ && editMgr_->edit())
+                    x = editMgr_->edit()->tempoSequence.toBeats(editMgr_->transport().getPosition()).inBeats()
+                        * pixelsPerBeat_;
+                showLaneMenu(lane, x, globalPos);
+            });
+    connect(patternLaneHeader_, &PatternLaneHeader::muteToggled, this, [this](int lane, bool muted) {
+        deferLaneEdit([lane, muted](PatternManager& pm) { pm.setPlaylistLaneMuted(lane, muted); });
+    });
+    connect(patternLaneHeader_, &PatternLaneHeader::soloToggled, this, [this](int lane, bool solo) {
+        deferLaneEdit([lane, solo](PatternManager& pm) { pm.setPlaylistLaneSolo(lane, solo); });
+    });
+    connect(patternLaneHeader_, &PatternLaneHeader::renameRequested, this, [this](int lane, const QString& name) {
+        deferLaneEdit([lane, name](PatternManager& pm) { pm.setPlaylistLaneName(lane, name); });
+    });
+    connect(patternLaneHeader_, &PatternLaneHeader::colourRequested, this, [this](int lane) {
+        QTimer::singleShot(0, this, [this, lane]() { chooseLaneColour(lane); });
+    });
+    showChannelTracks_ = QSettings().value(QString::fromLatin1(playlist::kShowChannelTracksKey), false).toBool();
+
     headerScrollArea_->setWidget(headerContainer_);
     qDebug() << "[TimelineView] ctor: header container created";
     bodyLayout_->addWidget(headerScrollArea_);
@@ -466,7 +504,12 @@ TimelineView::TimelineView(EditManager* editMgr, QWidget* parent)
         if (beat < 0) beat = 0;
         auto& ts = editMgr_->edit()->tempoSequence;
         auto time = ts.toTime(tracktion::BeatPosition::fromBeats(beat));
-        editMgr_->transport().setPosition(time);
+        editMgr_->seek(time);
+        // FL: clicking the playlist's ruler switches to Song mode. In Pattern
+        // mode Play loops the current pattern and the song playhead never
+        // moves, so the playlist would look stuck.
+        if (patternMgr_ && patternMgr_->mode() == PatternManager::Mode::Pattern)
+            patternMgr_->setMode(PatternManager::Mode::Song);
     });
 
     connect(ruler_, &TimeRuler::positionDragged, this, [this](double beat) {
@@ -474,7 +517,7 @@ TimelineView::TimelineView(EditManager* editMgr, QWidget* parent)
         if (beat < 0) beat = 0;
         auto& ts = editMgr_->edit()->tempoSequence;
         auto time = ts.toTime(tracktion::BeatPosition::fromBeats(beat));
-        editMgr_->transport().setPosition(time);
+        editMgr_->seek(time);
     });
 
     // Loop region handle drag -> update transport loop points
@@ -507,7 +550,12 @@ TimelineView::TimelineView(EditManager* editMgr, QWidget* parent)
 
     // Click on timeline blank area -> clear track selection
     connect(scene_, &TimelineScene::backgroundClicked,
-            this, [this](double, double) {
+            this, [this](double x, double y) {
+                // The Pen tool places the current pattern on an empty lane.
+                if (inPatternSection(y) && activeEditTool() == EditTool::Pen) {
+                    placeCurrentPatternAt(x, patternLaneAtSceneY(y));
+                    return;
+                }
                 selectTrack(nullptr);
                 clearTimeSelection();
             });
@@ -539,6 +587,10 @@ TimelineView::TimelineView(EditManager* editMgr, QWidget* parent)
     // Right-click on empty area -> timeline context menu
     connect(scene_, &TimelineScene::backgroundRightClicked,
             this, [this](QPointF scenePos, QPoint screenPos) {
+                if (inPatternSection(scenePos.y())) {
+                    showLaneMenu(patternLaneAtSceneY(scenePos.y()), scenePos.x(), screenPos);
+                    return;
+                }
                 QMenu menu;
                 menu.setAccessibleName("Timeline Context Menu");
 
@@ -567,6 +619,9 @@ TimelineView::TimelineView(EditManager* editMgr, QWidget* parent)
                 });
                 menu.addAction("Add MIDI Track", [this]() {
                     editMgr_->addMidiTrack();
+                    if (patternMgr_ && !showChannelTracks_)
+                        emit statusMessage("Added a channel to the Channel Rack (F6). Channel tracks are hidden "
+                                           "in the playlist; View > Show Channel Tracks shows them.", 6000);
                 });
                 // The actions run after menu.exec() (and some after a nested
                 // message box): the track may be gone by then (an agent tool
@@ -712,6 +767,14 @@ TimelineView::TimelineView(EditManager* editMgr, QWidget* parent)
         for (auto* item : clipItems_) scene_->removeItem(item);
         qDeleteAll(clipItems_);
         clipItems_.clear();
+        for (auto* item : patternBlockItems_) scene_->removeItem(item);
+        qDeleteAll(patternBlockItems_);
+        patternBlockItems_.clear();
+        patternBlocks_.clear();
+        pendingSelectedPlacements_.clear();
+        previewCache_.clear();
+        shownPatternKey_.clear();
+        stashedRows_.clear();
 
         layout_.clear();
         folderDividers_.clear();
@@ -1165,7 +1228,7 @@ bool TimelineView::syncTrackHeaders()
         return false;
     }
 
-    const auto displayItems = editMgr_->getDisplayItems();
+    const auto displayItems = shownDisplayItems();
 
     std::unordered_map<uint64_t, te::AudioTrack*> shownTracks;
     std::unordered_set<int> shownFolders;
@@ -1209,6 +1272,7 @@ bool TimelineView::syncTrackHeaders()
         if (t->isSolo(false)) { anySoloed = true; break; }
 
     std::vector<QWidget*> order;
+    if (patternLaneHeader_) order.push_back(patternLaneHeader_);
     int trackLayoutIdx = 0;
 
     for (const auto& item : displayItems) {
@@ -1321,21 +1385,29 @@ bool TimelineView::syncTrackHeaders()
     }
 
     bool rowsGrew = false;
+    std::vector<double> growth(layout_.size(), 0.0);
     for (int i = 0; i < static_cast<int>(trackHeaders_.size()); ++i) {
         double h = (i < static_cast<int>(layout_.size())) ? layout_[i].clipRowHeight : trackHeight_;
         trackHeaders_[i]->setTrackHeight(static_cast<int>(h) - 1);
         int actualH = trackHeaders_[i]->height() + 1;
         if (i < static_cast<int>(layout_.size()) && actualH > layout_[i].clipRowHeight) {
+            growth[size_t(i)] = actualH - layout_[i].clipRowHeight;
             layout_[i].clipRowHeight = actualH;
             rowsGrew = true;
         }
     }
     if (rowsGrew) {
-        double y = 0.0;
-        for (int i = 0; i < static_cast<int>(layout_.size()); ++i) {
-            layout_[i].yOffset = y;
-            y += layout_[i].totalHeight();
+        // Shift the rows (and folder dividers) below each grown row; the
+        // pattern lanes above the tracks stay where they are.
+        double shift = 0.0;
+        size_t f = 0;
+        for (size_t i = 0; i < layout_.size(); ++i) {
+            while (f < folderDividers_.size() && folderDividers_[f].yOffset <= layout_[i].yOffset + 1e-6)
+                folderDividers_[f++].yOffset += shift;
+            layout_[i].yOffset += shift;
+            shift += growth[i];
         }
+        for (; f < folderDividers_.size(); ++f) folderDividers_[f].yOffset += shift;
         sceneStale = true;
     }
 
@@ -1382,6 +1454,8 @@ bool TimelineView::isVideoLaneVisible() const
 void TimelineView::selectAllClips()
 {
     for (auto* item : clipItems_)
+        item->setSelected(true);
+    for (auto* item : patternBlockItems_)
         item->setSelected(true);
 }
 
@@ -1700,6 +1774,35 @@ void TimelineView::commitReorder()
                 }
             }
         }
+
+        // Tracks the playlist hides (channel tracks holding only pattern
+        // clips) have no header: they keep their place after the item that
+        // preceded them, so the channel rack order does not change.
+        {
+            auto sameItem = [](const EditManager::DisplayItem& a, const EditManager::DisplayItem& b) {
+                if (a.type != b.type) return false;
+                return a.type == EditManager::DisplayItem::Folder ? a.folderId == b.folderId
+                                                                  : a.track == b.track;
+            };
+            // The dragged track is no anchor: what followed it stays put.
+            te::AudioTrack* dragged = (reorderGroupSize_ == 1 && reorderCurrentIndex_ >= 0
+                                       && reorderCurrentIndex_ < static_cast<int>(orderedHeaders_.size()))
+                                          ? orderedHeaders_[size_t(reorderCurrentIndex_)].track : nullptr;
+            const EditManager::DisplayItem* previous = nullptr;
+            for (auto& fi : allItems) {
+                if (fi.type == EditManager::DisplayItem::Track && fi.track
+                    && !addedTrackIds.contains(fi.track->itemID.getRawID())) {
+                    int at = 0;
+                    if (previous)
+                        for (int k = 0; k < newItems.size(); ++k)
+                            if (sameItem(newItems[k], *previous)) { at = k + 1; break; }
+                    newItems.insert(at, fi);
+                    addedTrackIds.insert(fi.track->itemID.getRawID());
+                }
+                if (!(fi.type == EditManager::DisplayItem::Track && dragged && fi.track == dragged))
+                    previous = &fi;
+            }
+        }
         editMgr_->saveDisplayItems(newItems);
     }
 
@@ -1717,7 +1820,7 @@ juce::Array<te::AudioTrack*> TimelineView::getVisibleTracks() const
 {
     juce::Array<te::AudioTrack*> result;
     if (!editMgr_ || !editMgr_->edit()) return result;
-    auto items = editMgr_->getDisplayItems();
+    const auto items = shownDisplayItems();
     for (auto& item : items) {
         if (item.type != EditManager::DisplayItem::Track) continue;
         if (item.parentFolderId > 0 && editMgr_->isFolderCollapsed(item.parentFolderId))
@@ -1732,23 +1835,46 @@ void TimelineView::rebuildLayout()
     if (!editMgr_ || !editMgr_->edit()) {
         layout_.clear();
         folderDividers_.clear();
+        patternBlocks_.clear();
+        patternLaneInfos_.clear();
+        patternLaneCount_ = 0;
+        if (patternLaneHeader_) patternLaneHeader_->setVisible(false);
         return;
     }
 
-    auto displayItems = editMgr_->getDisplayItems();
+    // The pattern lanes come first; the tracks start below them.
+    if (patternMgr_) {
+        patternBlocks_ = playlist::patternBlocks(*patternMgr_);
+        patternLaneCount_ = playlist::laneCount(patternBlocks_, patternMgr_->usedPlaylistLaneCount());
+        patternLaneInfos_ = patternMgr_->playlistLanes(patternLaneCount_);
+    } else {
+        patternBlocks_.clear();
+        patternLaneInfos_.clear();
+        patternLaneCount_ = 0;
+    }
+    if (patternLaneHeader_) {
+        if (patternLaneCount_ > 0)
+            patternLaneHeader_->setLanes(patternLaneCount_, patternLaneHeight(), patternLaneInfos_);
+        patternLaneHeader_->setVisible(patternLaneCount_ > 0);
+    }
+
+    auto displayItems = shownDisplayItems();
 
     // Save old layout state keyed by track ID (each row remembers its own
     // track: matching rows to today's visible tracks by index would hand a
-    // deleted track's lane state to its neighbour).
+    // deleted track's lane state to its neighbour). Rows of tracks hidden
+    // for a while (channel tracks) come back with their state.
     std::map<uint64_t, TrackLayoutInfo> oldStateById;
     for (const auto& row : layout_)
         if (row.trackId.isValid())
             oldStateById[row.trackId.getRawID()] = row;
+    for (const auto& [id, row] : stashedRows_)
+        oldStateById.emplace(id, row);
 
     layout_.clear();
     folderDividers_.clear();
 
-    double y = 0.0;
+    double y = patternSectionHeight();
     int trackLayoutIdx = 0;
 
     for (auto& item : displayItems) {
@@ -1796,13 +1922,25 @@ void TimelineView::rebuildLayout()
         y += info.totalHeight();
         trackLayoutIdx++;
     }
+
+    // Keep the state of rows not shown now, for tracks that still exist.
+    // Their automation parameter is dropped (its plugin may go meanwhile).
+    stashedRows_.clear();
+    std::unordered_set<uint64_t> shownIds;
+    for (const auto& row : layout_) shownIds.insert(row.trackId.getRawID());
+    for (auto& [id, row] : oldStateById) {
+        if (shownIds.count(id) || !editMgr_->findAudioTrack(te::EditItemID::fromRawID(id))) continue;
+        TrackLayoutInfo kept = row;
+        kept.shownParam = nullptr;
+        stashedRows_.emplace(id, kept);
+    }
 }
 
 double TimelineView::trackYOffset(int trackIndex) const
 {
     if (trackIndex >= 0 && trackIndex < static_cast<int>(layout_.size()))
         return layout_[trackIndex].yOffset;
-    return trackIndex * trackHeight_;
+    return patternSectionHeight() + trackIndex * trackHeight_;
 }
 
 int TimelineView::trackIndexAtSceneY(double sceneY) const
@@ -1982,6 +2120,14 @@ void TimelineView::onAutomationParamChanged(int trackIndex, te::AutomatableParam
 void TimelineView::rebuildClips()
 {
     qDebug() << "[rebuildClips] start";
+    // A channel track started or stopped being hidden (a clip dragged off or
+    // onto it, a copy dropped...) without a tracks/edit signal yet: the rows
+    // would no longer match the headers, so take the full path.
+    if (patternMgr_ && !insideTracksChanged_ && editMgr_ && editMgr_->edit()
+        && !trackHeadersMatchVisibleTracks()) {
+        onTracksChanged();
+        return;
+    }
     auto& theme = ThemeManager::instance().current();
 
     // Keep the clip selection across the rebuild (nudging rebuilds each step).
@@ -1989,6 +2135,17 @@ void TimelineView::rebuildClips()
     for (auto* item : clipItems_)
         if (item->isSelected() && item->clip() && editMgr_ && editMgr_->isClipValid(item->clip()))
             selectedClipIds.push_back(item->clip()->itemID);
+    std::vector<int> selectedPlacementIds;
+    for (auto* item : patternBlockItems_)
+        if (item->isSelected()) selectedPlacementIds.push_back(item->placementId());
+    if (!pendingSelectedPlacements_.empty()) {
+        selectedPlacementIds = std::move(pendingSelectedPlacements_);
+        pendingSelectedPlacements_.clear();
+    }
+
+    for (auto* item : patternBlockItems_) scene_->removeItem(item);
+    qDeleteAll(patternBlockItems_);
+    patternBlockItems_.clear();
 
     for (auto* item : clipItems_) scene_->removeItem(item);
     for (auto* item : trackBgItems_) scene_->removeItem(item);
@@ -2025,6 +2182,8 @@ void TimelineView::rebuildClips()
             totalBeats = std::max(totalBeats, endBeat + beatsPerBar * 8.0);
         }
     }
+    for (const auto& b : patternBlocks_)
+        totalBeats = std::max(totalBeats, b.startBeat + b.lengthBeats + beatsPerBar * 8.0);
     double sceneWidth = totalBeats * pixelsPerBeat_;
     double sceneHeight = 0.0;
     if (!layout_.empty())
@@ -2033,6 +2192,7 @@ void TimelineView::rebuildClips()
         double folderBottom = folderDividers_.back().yOffset + FolderDividerInfo::kHeight;
         sceneHeight = std::max(sceneHeight, folderBottom);
     }
+    sceneHeight = std::max(sceneHeight, patternSectionHeight());
     if (sceneHeight <= 0.0)
         sceneHeight = numTracks * trackHeight_;
     scene_->setSceneRect(0, 0, sceneWidth, std::max(sceneHeight, double(height())));
@@ -2088,6 +2248,35 @@ void TimelineView::rebuildClips()
         }
     }
 
+    // Pattern lanes: alternating stripes, a line between lanes and a
+    // stronger one under the section.
+    if (patternLaneCount_ > 0) {
+        const double laneH = patternLaneHeight();
+        QPen laneSeparator(theme.border, 1.0);
+        for (int l = 0; l < patternLaneCount_; ++l) {
+            QColor bg = (l % 2 == 0) ? theme.trackBackground.darker(108) : theme.trackBackground.darker(102);
+            // A lane with its own colour is tinted with it, slightly.
+            if (l < patternLaneInfos_.size() && patternLaneInfos_[l].colour.isValid()) {
+                const QColor c = patternLaneInfos_[l].colour;
+                const double t = 0.08;
+                bg = QColor(int(bg.red() * (1.0 - t) + c.red() * t), int(bg.green() * (1.0 - t) + c.green() * t),
+                            int(bg.blue() * (1.0 - t) + c.blue() * t));
+            }
+            auto* laneBg = scene_->addRect(0, l * laneH, sceneWidth, laneH, QPen(Qt::NoPen), QBrush(bg));
+            laneBg->setZValue(-2);
+            trackBgItems_.push_back(laneBg);
+            if (l + 1 < patternLaneCount_) {
+                auto* line = scene_->addLine(0, (l + 1) * laneH, sceneWidth, (l + 1) * laneH, laneSeparator);
+                line->setZValue(-0.5);
+                trackSeparatorItems_.push_back(line);
+            }
+        }
+        auto* bottom = scene_->addLine(0, patternSectionHeight() - 1.0, sceneWidth, patternSectionHeight() - 1.0,
+                                       QPen(theme.separator, 2.0));
+        bottom->setZValue(-0.4);
+        trackSeparatorItems_.push_back(bottom);
+    }
+
     for (int i = 0; i < numTracks; ++i) {
         double y = trackYOffset(i);
         double thisH = (i < static_cast<int>(layout_.size())) ? layout_[i].clipRowHeight : trackHeight_;
@@ -2126,11 +2315,17 @@ void TimelineView::rebuildClips()
     drawGridLines();
     qDebug() << "[rebuildClips] grid done, building clip items";
 
+    // With the channel tracks hidden, pattern clips are only ever drawn as
+    // their placement's block, also on a channel track shown because it
+    // holds other clips too.
+    const bool blocksOnly = patternMgr_ && !showChannelTracks_;
     for (int ti = 0; ti < numTracks; ++ti) {
         auto* track = tracks[ti];
         double clipH = (ti < static_cast<int>(layout_.size())) ? layout_[ti].clipRowHeight : trackHeight_;
         int clipIdx = 0;
         for (auto* clip : track->getClips()) {
+            if (blocksOnly && patternMgr_->patternOfClip(clip) > 0)
+                continue;
             if (auto* mc = dynamic_cast<te::MidiClip*>(clip)) {
                 if (editMgr_->isLinkedSecondary(mc))
                     continue;
@@ -2145,6 +2340,12 @@ void TimelineView::rebuildClips()
                                 [this]() { rebuildClips(); });
             item->setTrackYOffsetFunc([this](int idx) { return trackYOffset(idx); });
             item->setTrackAtYFunc([this](double y) { return trackIndexAtSceneY(y); });
+            // Row indices count only the tracks shown (hidden channel tracks
+            // and collapsed folders' tracks are left out).
+            item->setTrackForIndexFunc([this](int idx) -> te::AudioTrack* {
+                const auto shown = getVisibleTracks();
+                return idx >= 0 && idx < shown.size() ? shown[idx] : nullptr;
+            });
             if (item->isMidiClip()) {
                 if (auto* mc = dynamic_cast<te::MidiClip*>(clip)) {
                     auto linked = editMgr_->getLinkedMidiClips(track, mc);
@@ -2181,6 +2382,7 @@ void TimelineView::rebuildClips()
         }
     }
 
+    buildPatternBlocks(sceneWidth, selectedPlacementIds);
     rebuildAutomationLanes(sceneWidth);
     rebuildTakeLanes(sceneWidth);
     updateLoopOverlay();
@@ -2291,9 +2493,11 @@ void TimelineView::updateRecordingPreviews()
     }
     // The looper's pads, printing as they play.
     std::set<te::EditItemID> printing;
-    if (edit) {
+    // (Runs every playhead tick: the visible tracks only when something prints.)
+    const auto prints = edit ? editMgr_->looper().livePrints() : std::vector<LooperEngine::LivePrint>{};
+    if (!prints.empty()) {
         auto tracks = getVisibleTracks();
-        for (const auto& print : editMgr_->looper().livePrints()) {
+        for (const auto& print : prints) {
             int i = 0;
             while (i < tracks.size() && tracks[i]->itemID != print.track) ++i;
             if (i >= tracks.size()) continue;
@@ -2426,10 +2630,28 @@ void TimelineView::handleFileDrop(const QString& path, double xPos, int yPos)
     if (trackIdx < 0) trackIdx = 0;
     if (trackIdx >= tracks.size()) trackIdx = tracks.size() - 1;
 
-    if (tracks.isEmpty()) return;
-
     auto ext = droppedFile.getFileExtension().toLowerCase();
     bool isMidiFile = (ext == ".mid" || ext == ".midi");
+
+    // Dropped on the pattern lanes, or with every track hidden (a beat made
+    // of channels only): onto a new track of its own (audio files onto the
+    // first audio track shown, as for a drop on a MIDI track).
+    if (tracks.isEmpty() || inPatternSection(double(yPos))) {
+        if (isMidiFile) {
+            auto* newTrack = editMgr_->addMidiTrack();
+            if (!newTrack) return;
+            editMgr_->importMidiFileToTrack(*newTrack, droppedFile, beat);
+        } else {
+            te::AudioTrack* dest = nullptr;
+            for (auto* t : tracks)
+                if (!editMgr_->isMidiTrack(t) && !editMgr_->isBusTrack(t)) { dest = t; break; }
+            if (!dest) dest = editMgr_->addAudioTrack();
+            if (!dest) return;
+            editMgr_->addAudioClipToTrack(*dest, droppedFile, beat);
+        }
+        rebuildClips();
+        return;
+    }
     bool destIsMidiTrack = editMgr_->isMidiTrack(tracks[trackIdx]);
 
     if (isMidiFile) {
@@ -2522,6 +2744,8 @@ void TimelineView::deleteSelectedClips()
             toDelete.push_back(item->clip());
     }
 
+    // Clips only (cut uses it after copying them); Delete removes the
+    // selected pattern blocks too (deleteSelection).
     if (toDelete.empty()) return;
 
     const bool ripple = rippleEditing()
@@ -2574,7 +2798,7 @@ void TimelineView::handleToolClick(QPointF scenePos, Qt::KeyboardModifiers mods)
         case EditTool::Range:
             // A click without a drag places the playhead.
             clearTimeSelection();
-            editMgr_->transport().setPosition(time);
+            editMgr_->seek(time);
             break;
         case EditTool::Razor:
             // Shift+click cuts every track at that point.
@@ -2588,6 +2812,8 @@ void TimelineView::handleToolClick(QPointF scenePos, Qt::KeyboardModifiers mods)
         case EditTool::Eraser:
             if (auto* item = clipItemAt(scenePos))
                 editMgr_->deleteClips(withLinkedClips({ item->clip() }), rippleEditing());
+            else if (auto* block = blockItemAt(scenePos))
+                removePlacements({ block->placementId() });
             break;
         default:
             break;
@@ -2711,8 +2937,13 @@ void TimelineView::deleteSelection(bool ripple)
     for (auto* item : clipItems_)
         if (item && item->isSelected() && item->clip())
             clips.push_back(item->clip());
-    if (clips.empty()) return;
-    editMgr_->deleteClips(withLinkedClips(clips), ripple);
+    const auto placements = selectedPlacements();
+    if (clips.empty() && placements.isEmpty()) return;
+    // Clips first: removing placements rebuilds the clip items. Both in one
+    // undo step (the placements join the clips' transaction).
+    if (!clips.empty())
+        editMgr_->deleteClips(withLinkedClips(clips), ripple);
+    removePlacements(placements, clips.empty());
     emit selectedClipsDeleted();
 }
 
@@ -2724,6 +2955,9 @@ void TimelineView::selectClipsAfterPlayhead()
     for (auto* item : clipItems_)
         if (item->clip())
             item->setSelected(item->clip()->getPosition().getStart() >= playhead);
+    const double playheadBeat = editMgr_->edit()->tempoSequence.toBeats(playhead).inBeats();
+    for (auto* item : patternBlockItems_)
+        item->setSelected(item->block().startBeat >= playheadBeat - 1.0e-6);
 }
 
 void TimelineView::nudgeSelection(int direction, bool fine)
@@ -2738,6 +2972,21 @@ void TimelineView::nudgeSelection(int direction, bool fine)
     for (auto* item : clipItems_)
         if (item->isSelected() && item->clip())
             clips.push_back(item->clip());
+
+    // Selected pattern blocks move as wholes (one undo step).
+    std::vector<std::pair<int, double>> blocks;
+    for (auto* item : patternBlockItems_)
+        if (item->isSelected())
+            blocks.emplace_back(item->placementId(), std::max(0.0, item->block().startBeat + delta));
+    if (!blocks.empty() && patternMgr_ && clips.empty()) {
+        editMgr_->edit()->getUndoManager().beginNewTransaction("Nudge");
+        {
+            PatternManager::ScopedExternalTransaction tx(*patternMgr_);
+            for (auto& [pid, beat] : blocks) patternMgr_->movePlacement(pid, beat);
+        }
+        editMgr_->edit()->restartPlayback();
+        return;
+    }
 
     if (clips.empty()) {
         if (selection_.active) {
@@ -2917,6 +3166,14 @@ void TimelineView::handleEmptyAreaDoubleClick(double sceneX, double sceneY)
 {
     if (!editMgr_ || !editMgr_->edit()) return;
 
+    // An empty pattern lane: place the current pattern there (with the Pen
+    // tool the first click of the double-click already did).
+    if (inPatternSection(sceneY)) {
+        if (activeEditTool() != EditTool::Pen)
+            placeCurrentPatternAt(sceneX, patternLaneAtSceneY(sceneY));
+        return;
+    }
+
     double beat = sceneX / pixelsPerBeat_;
     int trackIdx = trackIndexAtSceneY(sceneY);
 
@@ -2945,6 +3202,10 @@ void TimelineView::handleBackgroundDragStarted(QPointF startScenePos)
 {
     clearMidiClipDrawPreview();
     if (!editMgr_ || !editMgr_->edit())
+        return;
+
+    // Pattern lanes hold pattern blocks only.
+    if (inPatternSection(startScenePos.y()))
         return;
 
     auto tracks = getVisibleTracks();
@@ -3080,6 +3341,447 @@ void TimelineView::selectClipItem(te::Clip* clip)
             continue;
         item->setSelected(item->clip() == clip);
     }
+}
+
+// ── Pattern lanes ───────────────────────────────────────────────────────────
+
+namespace {
+
+// What the lanes section shows, as one string: a refresh after a pattern
+// signal rebuilds only when it changed.
+QString patternLanesKey(const QVector<playlist::PatternBlock>& blocks,
+                        const std::unordered_map<int, Pattern>& patterns)
+{
+    QString key;
+    std::set<int> used;
+    for (const auto& b : blocks) {
+        key += QString::number(b.placementId) + QLatin1Char('/') + QString::number(b.patternId)
+             + QLatin1Char('/') + QString::number(b.lane) + QLatin1Char('@')
+             + QString::number(b.startBeat, 'f', 5) + QLatin1Char('+') + QString::number(b.lengthBeats, 'f', 5)
+             + QLatin1Char('"') + b.name + QLatin1Char('"') + QString::number(b.colour.rgba(), 16)
+             + (b.muted ? QLatin1Char('m') : QLatin1Char('-')) + QLatin1Char(';');
+        used.insert(b.patternId);
+    }
+    for (int id : used)
+        if (auto it = patterns.find(id); it != patterns.end())
+            key += QLatin1Char('[') + QString::number(id) + QLatin1Char(']')
+                 + playlist::patternPreviewKey(it->second);
+    return key;
+}
+
+std::unordered_map<int, Pattern> patternsById(const PatternManager& pm)
+{
+    std::unordered_map<int, Pattern> out;
+    for (const auto& p : pm.patterns()) out.emplace(p.id, p);
+    return out;
+}
+
+} // namespace
+
+void TimelineView::setPatternManager(PatternManager* patterns)
+{
+    if (patternMgr_ == patterns) return;
+    if (patternMgr_) disconnect(patternMgr_, nullptr, this, nullptr);
+    patternMgr_ = patterns;
+    previewCache_.clear();
+    shownPatternKey_.clear();
+    if (patterns) {
+        connect(patterns, &PatternManager::patternsChanged, this, [this]() { schedulePatternRefresh(); });
+        connect(patterns, &PatternManager::patternChanged, this, [this](int) { schedulePatternRefresh(); });
+        connect(patterns, &PatternManager::placementsChanged, this, [this]() { schedulePatternRefresh(); });
+        connect(patterns, &PatternManager::playlistLanesChanged, this, [this]() { schedulePatternRefresh(); });
+    }
+    onTracksChanged();
+}
+
+void TimelineView::setShowChannelTracks(bool show)
+{
+    if (show == showChannelTracks_) return;
+    showChannelTracks_ = show;
+    QSettings().setValue(QString::fromLatin1(playlist::kShowChannelTracksKey), show);
+    onTracksChanged();
+    emit showChannelTracksChanged(show);
+}
+
+QVector<int> TimelineView::selectedPlacements() const
+{
+    QVector<int> out;
+    for (auto* item : patternBlockItems_)
+        if (item->isSelected()) out.push_back(item->placementId());
+    return out;
+}
+
+QVector<EditManager::DisplayItem> TimelineView::shownDisplayItems() const
+{
+    if (!editMgr_ || !editMgr_->edit()) return {};
+    return playlist::shownDisplayItems(*editMgr_, patternMgr_.data(), showChannelTracks_,
+                                       editMgr_->getDisplayItems());
+}
+
+double TimelineView::patternLaneHeight() const
+{
+    // Follows the track height, so Alt+wheel zooms the lanes too.
+    return std::round(std::clamp(trackHeight_ * 0.55, 30.0, 140.0));
+}
+
+int TimelineView::patternLaneAtSceneY(double sceneY) const
+{
+    if (patternLaneCount_ <= 0) return -1;
+    const int lane = int(std::floor(sceneY / patternLaneHeight()));
+    return std::clamp(lane, 0, patternLaneCount_ - 1);
+}
+
+PatternBlockItem* TimelineView::blockItemAt(QPointF scenePos) const
+{
+    for (auto* item : scene_->items(scenePos))
+        if (item && item->type() == PatternBlockItem::Type)
+            return static_cast<PatternBlockItem*>(item);
+    return nullptr;
+}
+
+QPixmap TimelineView::patternPreview(const Pattern& p, QSize size)
+{
+    if (size.width() < 2 || size.height() < 2) return {};
+    const qreal dpr = graphicsView_ ? graphicsView_->devicePixelRatioF() : 1.0;
+    // A long pattern zoomed in would need a pixmap wider than Qt allows (and
+    // tens of MB): render at most 4096 device pixels wide; the block
+    // stretches it.
+    const int maxLogicalWidth = std::max(2, int(4096.0 / std::max<qreal>(1.0, dpr)));
+    size.setWidth(std::min(size.width(), maxLogicalWidth));
+    const QString key = playlist::patternPreviewKey(p) + QStringLiteral("@%1x%2x%3")
+                            .arg(size.width()).arg(size.height()).arg(dpr);
+    auto& entry = previewCache_[p.id];
+    if (entry.key != key || entry.pixmap.isNull()) {
+        entry.key = key;
+        entry.pixmap = PatternBlockItem::renderPreview(p, size, p.colour, dpr);
+    }
+    return entry.pixmap;
+}
+
+void TimelineView::buildPatternBlocks(double /*sceneWidth*/, const std::vector<int>& selected)
+{
+    shownPatternKey_.clear();
+    if (!patternMgr_ || patternLaneCount_ <= 0) {
+        previewCache_.clear();
+        return;
+    }
+    const auto byId = patternsById(*patternMgr_);
+    shownPatternKey_ = patternLanesKey(patternBlocks_, byId) + playlist::laneStateKey(patternLaneInfos_);
+
+    // Previews of patterns that are gone or no longer placed.
+    std::set<int> placed;
+    for (const auto& b : patternBlocks_) placed.insert(b.patternId);
+    for (auto it = previewCache_.begin(); it != previewCache_.end();)
+        it = placed.count(it->first) ? std::next(it) : previewCache_.erase(it);
+
+    // The block never changes the project itself: everything it asks for
+    // runs from the event loop, as it rebuilds the playlist (deleting the
+    // block that asked).
+    PatternBlockItem::Callbacks cb;
+    cb.laneAtY = [this](double y) { return patternLaneAtSceneY(y); };
+    cb.laneTop = [this](int lane) { return lane * patternLaneHeight(); };
+    cb.dropped = [this](int placementId, double beat, int lane, bool duplicate) {
+        // Dragging one of several selected blocks moves (or copies) them all
+        // by the same offset, like clips; otherwise just the one dragged.
+        struct Moved { int id; double start; int lane; };
+        std::vector<Moved> moved;
+        const PatternBlockItem* dragged = nullptr;
+        for (auto* item : patternBlockItems_)
+            if (item->placementId() == placementId) dragged = item;
+        if (!dragged) return;
+        const bool group = dragged->isSelected();
+        for (auto* item : patternBlockItems_)
+            if (group ? item->isSelected() : item == dragged)
+                moved.push_back({ item->placementId(), item->block().startBeat, item->block().lane });
+        double dBeat = beat - dragged->block().startBeat;
+        int dLane = lane - dragged->block().lane;
+        // The group keeps its shape at the song start and the first lane.
+        for (const auto& m : moved) {
+            dBeat = std::max(dBeat, -m.start);
+            dLane = std::max(dLane, -m.lane);
+        }
+        QTimer::singleShot(0, this, [this, moved, dBeat, dLane, duplicate]() {
+            if (!patternMgr_ || !editMgr_ || !editMgr_->edit()) return;
+            editMgr_->edit()->getUndoManager().beginNewTransaction(
+                duplicate ? (moved.size() > 1 ? "Duplicate Pattern Placements" : "Duplicate Pattern Placement")
+                          : (moved.size() > 1 ? "Move Pattern Placements" : "Move Pattern Placement"));
+            std::vector<int> select;
+            {
+                // One undo step for the whole drop.
+                PatternManager::ScopedExternalTransaction tx(*patternMgr_);
+                for (const auto& m : moved) {
+                    const double start = std::max(0.0, m.start + dBeat);
+                    const int toLane = std::clamp(m.lane + dLane, 0, PatternManager::kMaxPlaylistLane);
+                    if (duplicate) {
+                        const int id = patternMgr_->duplicatePlacement(m.id, start, toLane);
+                        if (id > 0) select.push_back(id);
+                    } else if (patternMgr_->movePlacement(m.id, start, toLane)) {
+                        select.push_back(m.id);
+                    }
+                }
+            }
+            if (!select.empty()) pendingSelectedPlacements_ = std::move(select);
+            editMgr_->edit()->restartPlayback();
+        });
+    };
+    cb.openRequested = [this](int patternId) {
+        QTimer::singleShot(0, this, [this, patternId]() { openPattern(patternId); });
+    };
+    cb.menuRequested = [this](int placementId, QPoint screenPos) {
+        QTimer::singleShot(0, this, [this, placementId, screenPos]() { showPlacementMenu(placementId, screenPos); });
+    };
+
+    const double laneH = patternLaneHeight();
+    for (const auto& b : patternBlocks_) {
+        auto it = byId.find(b.patternId);
+        if (it == byId.end()) continue;
+        const double w = std::max(2.0, b.lengthBeats * pixelsPerBeat_);
+        const double h = std::max(4.0, laneH - 2.0);
+        const double th = PatternBlockItem::titleHeight(h);
+        const QPixmap preview = patternPreview(it->second, QSize(int(w - 2.0), int(h - th - 2.0)));
+        auto* item = new PatternBlockItem(b, pixelsPerBeat_, laneH, preview, &snapper_, cb);
+        item->setPos(b.startBeat * pixelsPerBeat_, b.lane * laneH + 1.0);
+        item->setZValue(1);
+        scene_->addItem(item);
+        if (std::find(selected.begin(), selected.end(), b.placementId) != selected.end())
+            item->setSelected(true);
+        patternBlockItems_.push_back(item);
+    }
+}
+
+QString TimelineView::patternViewKey() const
+{
+    if (!patternMgr_) return {};
+    const auto blocks = playlist::patternBlocks(*patternMgr_);
+    const int count = playlist::laneCount(blocks, patternMgr_->usedPlaylistLaneCount());
+    return patternLanesKey(blocks, patternsById(*patternMgr_))
+         + playlist::laneStateKey(patternMgr_->playlistLanes(count));
+}
+
+void TimelineView::schedulePatternRefresh()
+{
+    if (patternRefreshScheduled_) return;
+    patternRefreshScheduled_ = true;
+    QTimer::singleShot(0, this, [this]() {
+        patternRefreshScheduled_ = false;
+        if (!editMgr_ || !editMgr_->edit() || insideTracksChanged_) return;
+        // A channel track that started or stopped holding only pattern clips.
+        if (!trackHeadersMatchVisibleTracks()) {
+            onTracksChanged();
+            return;
+        }
+        if (patternViewKey() != shownPatternKey_)
+            rebuildClips();
+    });
+}
+
+void TimelineView::openPattern(int patternId)
+{
+    if (!patternMgr_ || !patternMgr_->patternExists(patternId)) return;
+    patternMgr_->setCurrentPattern(patternId);
+    emit patternOpenRequested(patternId);
+}
+
+void TimelineView::placeCurrentPatternAt(double sceneX, int lane)
+{
+    if (!patternMgr_ || !editMgr_ || !editMgr_->edit()) return;
+    const int id = patternMgr_->currentPattern();
+    const auto p = id > 0 ? patternMgr_->pattern(id) : std::nullopt;
+    if (!p) {
+        emit statusMessage("No pattern to place: make one in the Channel Rack (F6) first", 5000);
+        return;
+    }
+    // At the start of the bar clicked.
+    const double beatsPerBar = std::max(1, editMgr_->getTimeSigNumerator());
+    const double beat = std::max(0.0, sceneX / pixelsPerBeat_);
+    const double start = std::floor(beat / beatsPerBar + 1.0e-9) * beatsPerBar;
+    const int placementId = patternMgr_->placePattern(id, start, std::max(0, lane));
+    if (placementId <= 0) {
+        emit statusMessage(QString("Could not place \"%1\"").arg(p->name), 4000);
+        return;
+    }
+    pendingSelectedPlacements_ = { placementId };
+    editMgr_->edit()->restartPlayback();
+}
+
+bool TimelineView::removePlacements(const QVector<int>& placementIds, bool newTransaction)
+{
+    if (!patternMgr_ || placementIds.isEmpty() || !editMgr_ || !editMgr_->edit()) return false;
+    if (newTransaction)
+        editMgr_->edit()->getUndoManager().beginNewTransaction(
+            placementIds.size() > 1 ? "Delete Pattern Placements" : "Remove Pattern Placement");
+    bool any = false;
+    {
+        PatternManager::ScopedExternalTransaction tx(*patternMgr_);
+        for (int id : placementIds)
+            any = patternMgr_->removePlacement(id) || any;
+    }
+    if (any && editMgr_->edit()) editMgr_->edit()->restartPlayback();
+    return any;
+}
+
+void TimelineView::showPlacementMenu(int placementId, QPoint screenPos)
+{
+    if (!patternMgr_) return;
+    std::optional<playlist::PatternBlock> found;
+    for (const auto& b : patternBlocks_)
+        if (b.placementId == placementId) { found = b; break; }
+    if (!found) return;
+    const auto block = *found;
+    const auto selected = selectedPlacements();
+    const bool many = selected.size() > 1 && selected.contains(placementId);
+
+    QMenu menu;
+    menu.setAccessibleName("Pattern Block Menu");
+    menu.addAction(QString("Open \"%1\" in Channel Rack").arg(block.name),
+                   [this, block]() { openPattern(block.patternId); });
+    menu.addSeparator();
+    menu.addAction("Duplicate After", [this, block]() {
+        if (!patternMgr_) return;
+        const int id = patternMgr_->duplicatePlacement(block.placementId, block.startBeat + block.lengthBeats,
+                                                       block.lane);
+        if (id > 0) pendingSelectedPlacements_ = { id };
+    });
+    menu.addAction("Make Unique", [this, block]() {
+        if (!patternMgr_) return;
+        const int id = patternMgr_->makePlacementUnique(block.placementId);
+        if (id <= 0) {
+            emit statusMessage("Could not make the pattern unique", 4000);
+            return;
+        }
+        patternMgr_->setCurrentPattern(id);
+        if (auto p = patternMgr_->pattern(id))
+            emit statusMessage(QString("This placement now plays its own pattern, \"%1\"").arg(p->name), 4000);
+    });
+    menu.addAction("Rename Pattern...", [this, block]() {
+        if (!patternMgr_) return;
+        const auto p = patternMgr_->pattern(block.patternId);
+        if (!p) return;
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, "Rename Pattern", "Pattern name:",
+                                                   QLineEdit::Normal, p->name, &ok);
+        if (ok && patternMgr_ && !name.trimmed().isEmpty())
+            patternMgr_->renamePattern(block.patternId, name);
+    });
+    menu.addAction("Change Pattern Colour...", [this, block]() {
+        QTimer::singleShot(0, this, [this, id = block.patternId]() { choosePatternColour(id); });
+    });
+    menu.addSeparator();
+    menu.addAction(many ? QString("Delete %1 Placements").arg(selected.size()) : QString("Delete"),
+                   [this, block, many, selected]() {
+                       if (removePlacements(many ? selected : QVector<int>{ block.placementId }))
+                           emit selectedClipsDeleted();
+                   });
+    menu.exec(screenPos);
+}
+
+void TimelineView::deferLaneEdit(std::function<void(PatternManager&)> edit, bool restartPlayback)
+{
+    QTimer::singleShot(0, this, [this, edit = std::move(edit), restartPlayback]() {
+        if (!patternMgr_ || !editMgr_ || !editMgr_->edit()) return;
+        edit(*patternMgr_);
+        if (restartPlayback && editMgr_->edit()) editMgr_->edit()->restartPlayback();
+    });
+}
+
+void TimelineView::chooseLaneColour(int lane)
+{
+    if (!patternMgr_ || lane < 0) return;
+    const auto info = patternMgr_->playlistLane(lane);
+    const QColor start = playlist::laneColour(info, ThemeManager::instance().current().accent.darker(130));
+    const QColor c = QColorDialog::getColor(start, this, QString("Colour of \"%1\"").arg(info.name));
+    if (c.isValid() && patternMgr_) patternMgr_->setPlaylistLaneColour(lane, c);
+}
+
+void TimelineView::choosePatternColour(int patternId)
+{
+    if (!patternMgr_) return;
+    const auto p = patternMgr_->pattern(patternId);
+    if (!p) return;
+    const QColor c = QColorDialog::getColor(p->colour, this, QString("Colour of \"%1\"").arg(p->name));
+    if (c.isValid() && patternMgr_) patternMgr_->setPatternColour(patternId, c);
+}
+
+void TimelineView::showLaneMenu(int lane, double sceneX, QPoint screenPos)
+{
+    QMenu menu;
+    menu.setAccessibleName("Playlist Lane Menu");
+    const bool haveLane = patternMgr_ && lane >= 0;
+    const auto info = haveLane ? patternMgr_->playlistLane(lane) : PlaylistLaneInfo{};
+    int blocksOnLane = 0;
+    QVector<int> lanePlacements;
+    for (const auto& b : patternBlocks_)
+        if (b.lane == lane) { ++blocksOnLane; lanePlacements.push_back(b.placementId); }
+
+    if (haveLane) {
+        auto* title = menu.addAction(info.name);
+        title->setEnabled(false);
+        menu.addAction("Rename...", [this, lane]() {
+            QTimer::singleShot(0, this, [this, lane]() {
+                if (patternLaneHeader_) patternLaneHeader_->startRename(lane);
+            });
+        });
+        menu.addAction("Change Colour...", [this, lane]() {
+            QTimer::singleShot(0, this, [this, lane]() { chooseLaneColour(lane); });
+        });
+        auto* reset = menu.addAction("Reset Name and Colour", [this, lane]() {
+            deferLaneEdit([lane](PatternManager& pm) { pm.resetPlaylistLane(lane); });
+        });
+        reset->setEnabled(info.customName || info.colour.isValid());
+        menu.addSeparator();
+        auto* mute = menu.addAction("Mute");
+        mute->setCheckable(true);
+        mute->setChecked(info.muted);
+        connect(mute, &QAction::triggered, this, [this, lane](bool on) {
+            deferLaneEdit([lane, on](PatternManager& pm) { pm.setPlaylistLaneMuted(lane, on); });
+        });
+        auto* solo = menu.addAction("Solo");
+        solo->setCheckable(true);
+        solo->setChecked(info.solo);
+        connect(solo, &QAction::triggered, this, [this, lane](bool on) {
+            deferLaneEdit([lane, on](PatternManager& pm) { pm.setPlaylistLaneSolo(lane, on); });
+        });
+        menu.addSeparator();
+        auto* selectAll = menu.addAction(QString("Select All Blocks on Track (%1)").arg(blocksOnLane),
+                                         [this, lanePlacements]() {
+            for (auto* item : patternBlockItems_)
+                item->setSelected(lanePlacements.contains(item->placementId()));
+        });
+        selectAll->setEnabled(blocksOnLane > 0);
+        menu.addAction("Insert Track Above", [this, lane]() {
+            deferLaneEdit([lane](PatternManager& pm) { pm.insertPlaylistLane(lane); }, true);
+        });
+        auto* up = menu.addAction("Move Track Up", [this, lane]() {
+            deferLaneEdit([lane](PatternManager& pm) { pm.movePlaylistLane(lane, lane - 1); }, true);
+        });
+        up->setEnabled(lane > 0);
+        auto* down = menu.addAction("Move Track Down", [this, lane]() {
+            deferLaneEdit([lane](PatternManager& pm) { pm.movePlaylistLane(lane, lane + 1); }, true);
+        });
+        down->setEnabled(lane + 1 < patternLaneCount_);
+        menu.addAction(blocksOnLane > 0 ? QString("Delete Track and Its %1 Block%2")
+                                              .arg(blocksOnLane).arg(blocksOnLane == 1 ? "" : "s")
+                                        : QString("Delete Track"),
+                       [this, lane]() {
+            deferLaneEdit([lane](PatternManager& pm) { pm.removePlaylistLane(lane); }, true);
+        });
+        menu.addSeparator();
+    }
+
+    const int cur = patternMgr_ ? patternMgr_->currentPattern() : 0;
+    const auto p = cur > 0 ? patternMgr_->pattern(cur) : std::nullopt;
+    auto* place = menu.addAction(p ? QString("Place \"%1\" Here").arg(p->name) : QString("Place Current Pattern Here"),
+                                 [this, sceneX, lane]() { placeCurrentPatternAt(sceneX, lane); });
+    place->setEnabled(p.has_value() && lane >= 0);
+    menu.addSeparator();
+    auto* show = menu.addAction("Show Channel Tracks");
+    show->setCheckable(true);
+    show->setChecked(showChannelTracks_);
+    show->setToolTip("Also show the channels' own tracks (their pattern clips, automation, takes)");
+    connect(show, &QAction::toggled, this, [this](bool on) {
+        QTimer::singleShot(0, this, [this, on]() { setShowChannelTracks(on); });
+    });
+    menu.exec(screenPos);
 }
 
 } // namespace OpenDaw

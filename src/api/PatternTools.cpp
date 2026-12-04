@@ -9,9 +9,11 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QRegularExpression>
 #include <QStringList>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <optional>
 
 namespace OpenDaw {
@@ -204,7 +206,41 @@ QJsonObject placementJson(EditManager& em, const PatternPlacement& pl, double le
         {"start_beat", roundBeat(pl.startBeat)},
         {"start_bar", roundBeat(barFromBeat(em, pl.startBeat))},
         {"end_beat", roundBeat(pl.startBeat + lengthBeats)},
+        {"lane", pl.lane},
         {"clip_ids", clips}};
+}
+
+// A placement's lane argument: absent = -1 (default), else a lane index.
+std::optional<AiToolResult> laneArg(const QJsonObject& input, const QString& id, int& lane)
+{
+    lane = -1;
+    if (!input.contains("lane")) return std::nullopt;
+    const double v = input.value("lane").toDouble(-1.0);
+    if (v < 0.0 || v != std::floor(v) || v > double(PatternManager::kMaxPlaylistLane))
+        return aiErr(id, AiErrorCode::InvalidArgument,
+                     QString("lane must be an integer from 0 to %1 (0 = \"Playlist 1\").")
+                         .arg(PatternManager::kMaxPlaylistLane));
+    lane = int(v);
+    return std::nullopt;
+}
+
+QJsonObject playlistLaneJson(const PlaylistLaneInfo& l, int placementCount)
+{
+    return QJsonObject{
+        {"lane", l.lane},
+        {"name", l.name},
+        {"custom_name", l.customName},
+        {"color", l.colour.isValid() ? QJsonValue(colourHex(l.colour)) : QJsonValue(QJsonValue::Null)},
+        {"muted", l.muted},
+        {"solo", l.solo},
+        {"effectively_muted", l.effectivelyMuted},
+        {"placement_count", placementCount}};
+}
+
+QJsonObject laneSchema(const char* what)
+{
+    return QJsonObject{{"type", "integer"}, {"minimum", 0}, {"maximum", PatternManager::kMaxPlaylistLane},
+                       {"description", what}};
 }
 
 QJsonObject patternSummary(PatternManager& pm, const Pattern& p)
@@ -218,6 +254,14 @@ QJsonObject patternSummary(PatternManager& pm, const Pattern& p)
         {"length_beats", p.lengthBeats()},
         {"channel_count", int(p.channels.size())},
         {"placement_count", int(pm.placements(p.id).size())},
+        {"placements", [&pm, &p]() {
+             QJsonArray list;
+             for (auto& pl : pm.placements(p.id))
+                 list.append(QJsonObject{{"placement_id", pl.placementId},
+                                         {"start_beat", roundBeat(pl.startBeat)},
+                                         {"lane", pl.lane}});
+             return list;
+         }()},
         {"is_current", pm.currentPattern() == p.id}};
 }
 
@@ -359,7 +403,13 @@ const char* kModel =
     "pattern on the playlist (place_pattern) creates one linked MIDI clip per used channel at that "
     "position; every placement is rebuilt automatically when the pattern changes. Editing the notes of a "
     "placement clip (piano roll, MIDI note tools) writes them back into the pattern and updates its other "
-    "placements; a placement clip moved to another track becomes an ordinary clip.";
+    "placements; a placement clip moved to another track becomes an ordinary clip. The playlist shows each "
+    "placement as ONE block on a playlist lane (FL Studio's playlist tracks: lane 0 = \"Playlist 1\", lane 1 = "
+    "\"Playlist 2\", ...); lanes can be renamed, coloured, muted and soloed (list_playlist_lanes, "
+    "set_playlist_lane): a placement on a muted lane (or on a lane that is not soloed while another is) is "
+    "silent. "
+    "A pattern's placements default to the lane of its index (Pattern 1 on lane 0, Pattern 2 on lane 1...). "
+    "The channel tracks themselves are hidden from the playlist while they only hold pattern clips.";
 
 const char* kSampleFlow =
     "Building a beat from drum samples: find_samples {query:'kick'} -> add_sample_channel {path:<a result's "
@@ -380,7 +430,8 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
         AiToolExtension t;
         t.definition = makeTool("list_patterns",
             QString(kModel) + " Lists every pattern: {patterns:[{id 'pattern:<n>', name, colour, length_steps, "
-            "steps_per_beat, length_beats, channel_count, placement_count, is_current}], current_pattern, "
+            "steps_per_beat, length_beats, channel_count, placement_count, placements:[{placement_id, "
+            "start_beat, lane}], is_current}], current_pattern, "
             "mode ('pattern' or 'song')}. Use get_pattern for the steps.",
             {});
         t.handler = [pmp, exp](const QJsonObject&, const QString& id) -> AiToolResult {
@@ -406,7 +457,8 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
             "Returns one pattern: {id, name, colour, length_steps, steps_per_beat, length_beats, channels:"
             "[{track_id, track_name, root_note, sample?, steps_string, steps:[{step, velocity, note}], notes:"
             "[{start_step, length_steps, note, velocity, root?}]}], placements:[{placement_id, pattern_id, "
-            "start_beat, start_bar, end_beat, clip_ids}]}. Only channels with at least one note are listed. "
+            "start_beat, start_bar, end_beat, lane, clip_ids}]}. lane is the placement's playlist lane "
+            "(0 = \"Playlist 1\"). Only channels with at least one note are listed. "
             "notes is the full content (what plays); steps is the step-sequencer view (a step is on when a "
             "note starts exactly on it). root:true marks notes that follow the channel's root note. "
             "steps_string shows one character per step: 'x' on, 'X' accent (velocity 127), '.' off, with '|' "
@@ -835,6 +887,8 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
         props["pattern"] = patternRefSchema();
         props["start_bar"] = propNumberMin("1-based bar where the placement starts (1 = song start).", 1.0);
         props["start_beat"] = propNumberMin("Start position in beats (0 = song start). Alternative to start_bar.", 0.0);
+        props["lane"] = laneSchema("Playlist lane (playlist track) to put the block on: 0 = \"Playlist 1\". "
+                                   "Default: the pattern's own lane (its index: Pattern 1 on lane 0...).");
         AiToolExtension t;
         t.definition = makeTool("place_pattern",
             "Puts a pattern on the playlist (arrangement): creates one linked MIDI clip per used channel, "
@@ -842,7 +896,9 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
             "is appended right after the last placement of any pattern (beat 0 if there are none), so "
             "calling it N times lays the pattern out back to back. Placements of the same pattern stay "
             "linked: editing the pattern updates all of them. An empty pattern gets one empty clip on the "
-            "first channel. Returns {placement_id, pattern_id, start_beat, start_bar, end_beat, clip_ids}.",
+            "first channel. The playlist draws the placement as one block on playlist lane `lane` (lanes = "
+            "playlist tracks, visual only). Returns {placement_id, pattern_id, start_beat, start_bar, end_beat, "
+            "lane, clip_ids}.",
             props, {"pattern"});
         t.handler = [pmp, exp](const QJsonObject& input, const QString& id) -> AiToolResult {
             if (auto e = checkEditable(*exp, id, true)) return *e;
@@ -851,6 +907,8 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
             if (pl.error) return *pl.error;
             if (input.contains("start_bar") && input.contains("start_beat"))
                 return aiErr(id, AiErrorCode::InvalidArgument, "Give start_bar or start_beat, not both.");
+            int lane = -1;
+            if (auto e = laneArg(input, id, lane)) return *e;
             auto p = pmp->pattern(pl.id);
             if (!p) return aiErr(id, AiErrorCode::NotFound, "Pattern not found.");
             if (p->channels.isEmpty() && pmp->channels().isEmpty())
@@ -871,7 +929,7 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
             }
 
             PatternManager::ScopedExternalTransaction tx(*pmp);
-            const int placementId = pmp->placePattern(pl.id, start);
+            const int placementId = pmp->placePattern(pl.id, start, lane);
             if (placementId == 0) return aiErr(id, AiErrorCode::Failed, "Could not place the pattern.");
             for (auto& placed : pmp->placements(pl.id))
                 if (placed.placementId == placementId)
@@ -907,6 +965,177 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
             return aiOk(id, QJsonObject{{"removed", placementId}, {"pattern_id", ids::makePattern(patternId)}});
         };
         t.flags = mutatingFlags(true);
+        tools.append(t);
+    }
+
+    // ── move_pattern_placement / duplicate_pattern_placement ────────────────
+    // A placement's pattern and length, or an error result.
+    struct PlacementLookup {
+        PatternPlacement placement;
+        double lengthBeats = 0.0;
+        std::optional<AiToolResult> error;
+    };
+    auto lookupPlacement = [pmp](const QJsonObject& input, const QString& id) {
+        PlacementLookup r;
+        const int placementId = input.value("placement_id").toInt(0);
+        for (auto& pl : pmp->placements(0))
+            if (pl.placementId == placementId) {
+                r.placement = pl;
+                if (auto p = pmp->pattern(pl.patternId)) r.lengthBeats = p->lengthBeats();
+                return r;
+            }
+        r.error = aiErr(id, AiErrorCode::NotFound,
+                        QString("Placement %1 not found. Use get_pattern or list_patterns to list placements.")
+                            .arg(placementId));
+        return r;
+    };
+    // start_bar | start_beat (not both); `fallback` when neither is given.
+    auto startArg = [exp](const QJsonObject& input, const QString& id, double fallback, double& start)
+        -> std::optional<AiToolResult> {
+        if (input.contains("start_bar") && input.contains("start_beat"))
+            return aiErr(id, AiErrorCode::InvalidArgument, "Give start_bar or start_beat, not both.");
+        start = fallback;
+        if (input.contains("start_bar")) start = beatFromBar(*exp->editManager(), input.value("start_bar").toDouble(1.0));
+        else if (input.contains("start_beat")) start = std::max(0.0, input.value("start_beat").toDouble(0.0));
+        return std::nullopt;
+    };
+    {
+        QJsonObject props;
+        props["placement_id"] = QJsonObject{{"type", "integer"}, {"minimum", 1},
+                                            {"description", "placement_id from get_pattern, list_patterns or place_pattern."}};
+        props["start_bar"] = propNumberMin("New 1-based start bar. Default: unchanged.", 1.0);
+        props["start_beat"] = propNumberMin("New start in beats (alternative to start_bar). Default: unchanged.", 0.0);
+        props["lane"] = laneSchema("New playlist lane (0 = \"Playlist 1\"). Default: unchanged.");
+        AiToolExtension t;
+        t.definition = makeTool("move_pattern_placement",
+            "Moves one pattern placement on the playlist: to a new start (start_bar or start_beat) and/or "
+            "another playlist lane (lanes = the playlist's tracks, \"Playlist 1\" = lane 0; a "
+            "placement moved onto a muted lane goes silent). All of the placement's channel clips move together; it stays linked to its "
+            "pattern. One undo step. Returns the placement {placement_id, pattern_id, start_beat, start_bar, "
+            "end_beat, lane, clip_ids}.",
+            props, {"placement_id"});
+        t.handler = [pmp, exp, lookupPlacement, startArg](const QJsonObject& input, const QString& id) -> AiToolResult {
+            if (auto e = checkEditable(*exp, id, true)) return *e;
+            auto found = lookupPlacement(input, id);
+            if (found.error) return *found.error;
+            double start = 0.0;
+            if (auto e = startArg(input, id, found.placement.startBeat, start)) return *e;
+            int lane = -1;
+            if (auto e = laneArg(input, id, lane)) return *e;
+            if (!input.contains("start_bar") && !input.contains("start_beat") && lane < 0)
+                return aiErr(id, AiErrorCode::InvalidArgument, "Give start_bar, start_beat or lane.");
+            PatternManager::ScopedExternalTransaction tx(*pmp);
+            if (!pmp->movePlacement(found.placement.placementId, start, lane))
+                return aiErr(id, AiErrorCode::Failed, "Could not move the placement.");
+            for (auto& pl : pmp->placements(0))
+                if (pl.placementId == found.placement.placementId)
+                    return aiOk(id, placementJson(*exp->editManager(), pl, found.lengthBeats));
+            return aiErr(id, AiErrorCode::Internal, "The placement was moved but cannot be found.");
+        };
+        t.flags = mutatingFlags();
+        tools.append(t);
+    }
+    {
+        QJsonObject props;
+        props["placement_id"] = QJsonObject{{"type", "integer"}, {"minimum", 1},
+                                            {"description", "placement_id of the placement to copy."}};
+        props["start_bar"] = propNumberMin("1-based bar where the copy starts.", 1.0);
+        props["start_beat"] = propNumberMin("Start of the copy in beats (alternative to start_bar).", 0.0);
+        props["lane"] = laneSchema("Playlist lane of the copy (0 = \"Playlist 1\"). Default: the source's lane.");
+        AiToolExtension t;
+        t.definition = makeTool("duplicate_pattern_placement",
+            "Places the pattern of an existing placement again (a linked copy: editing the pattern changes "
+            "both). Give start_bar or start_beat; without either, the copy goes right after the source. "
+            "lane = the playlist lane (playlist track) of the copy, default the source's. Returns the new "
+            "placement {placement_id, pattern_id, start_beat, start_bar, end_beat, lane, clip_ids}.",
+            props, {"placement_id"});
+        t.handler = [pmp, exp, lookupPlacement, startArg](const QJsonObject& input, const QString& id) -> AiToolResult {
+            if (auto e = checkEditable(*exp, id, true)) return *e;
+            auto found = lookupPlacement(input, id);
+            if (found.error) return *found.error;
+            double start = 0.0;
+            if (auto e = startArg(input, id, found.placement.startBeat + found.lengthBeats, start)) return *e;
+            int lane = -1;
+            if (auto e = laneArg(input, id, lane)) return *e;
+            PatternManager::ScopedExternalTransaction tx(*pmp);
+            const int newId = pmp->duplicatePlacement(found.placement.placementId, start, lane);
+            if (newId <= 0) return aiErr(id, AiErrorCode::Failed, "Could not duplicate the placement.");
+            for (auto& pl : pmp->placements(0))
+                if (pl.placementId == newId)
+                    return aiOk(id, placementJson(*exp->editManager(), pl, found.lengthBeats));
+            return aiErr(id, AiErrorCode::Internal, "The copy was created but cannot be found.");
+        };
+        t.flags = mutatingFlags();
+        tools.append(t);
+    }
+
+    // ── Playlist lanes (playlist tracks): name, colour, mute, solo ──────────
+    {
+        AiToolExtension t;
+        t.definition = makeTool("list_playlist_lanes",
+            "Lists the playlist lanes (FL Studio's playlist tracks, lane 0 = the first, shown as "
+            "\"Playlist 1\" until renamed) from lane 0 to the last one used by a placement or holding "
+            "settings: {lanes:[{lane, name, custom_name, color ('#rrggbb', null = the theme's default), "
+            "muted, solo, effectively_muted, placement_count}], any_solo}. effectively_muted is what you "
+            "hear: muted, or another lane is soloed and this one is not; the placements on such a lane are "
+            "silent. Change a lane with set_playlist_lane.",
+            {});
+        t.handler = [pmp, exp](const QJsonObject&, const QString& id) -> AiToolResult {
+            if (auto e = checkEditable(*exp, id, false)) return *e;
+            std::map<int, int> counts;
+            for (const auto& pl : pmp->placements(0)) ++counts[pl.lane];
+            QJsonArray lanes;
+            for (const auto& l : pmp->playlistLanes(std::max(1, pmp->usedPlaylistLaneCount())))
+                lanes.append(playlistLaneJson(l, counts[l.lane]));
+            return aiOk(id, QJsonObject{{"lanes", lanes}, {"any_solo", pmp->anyPlaylistLaneSoloed()}});
+        };
+        t.flags = readOnlyFlags();
+        tools.append(t);
+    }
+    {
+        QJsonObject props;
+        props["lane"] = laneSchema("The lane (0 = the first playlist track).");
+        props["name"] = prop("string", "New name. An empty string restores the default \"Playlist <lane+1>\".");
+        props["color"] = prop("string", "Lane colour as '#rrggbb'. An empty string restores the theme's default.");
+        props["muted"] = prop("boolean", "Mute the lane: every placement on it goes silent.");
+        props["solo"] = prop("boolean", "Solo the lane: while any lane is soloed, only soloed lanes play.");
+        AiToolExtension t;
+        t.definition = makeTool("set_playlist_lane",
+            "Changes one playlist lane (playlist track): its name, colour, mute and/or solo; give at least "
+            "one. Mute and solo are audible (the lane's placement clips are muted), and stay applied when "
+            "patterns change or placements move onto the lane. One undo step. Returns the lane like "
+            "list_playlist_lanes.",
+            props, {"lane"});
+        t.handler = [pmp, exp](const QJsonObject& input, const QString& id) -> AiToolResult {
+            if (auto e = checkEditable(*exp, id, true)) return *e;
+            int lane = -1;
+            if (auto e = laneArg(input, id, lane)) return *e;
+            if (lane < 0) return aiErr(id, AiErrorCode::InvalidArgument, "lane is required.");
+            if (!input.contains("name") && !input.contains("color") && !input.contains("muted")
+                && !input.contains("solo"))
+                return aiErr(id, AiErrorCode::InvalidArgument, "Give at least one of name, color, muted, solo.");
+            QColor colour;
+            if (input.contains("color")) {
+                const QString c = input.value("color").toString().trimmed();
+                static const QRegularExpression hex(QStringLiteral("^#[0-9a-fA-F]{6}$"));
+                if (!c.isEmpty() && !hex.match(c).hasMatch())
+                    return aiErr(id, AiErrorCode::InvalidArgument,
+                                 QString("color must look like '#rrggbb' (got '%1'), or '' for the default.").arg(c));
+                if (!c.isEmpty()) colour = QColor(c);
+            }
+            PatternManager::ScopedExternalTransaction tx(*pmp);
+            bool ok = true;
+            if (input.contains("name")) ok = pmp->setPlaylistLaneName(lane, input.value("name").toString()) && ok;
+            if (input.contains("color")) ok = pmp->setPlaylistLaneColour(lane, colour) && ok;
+            if (input.contains("muted")) ok = pmp->setPlaylistLaneMuted(lane, input.value("muted").toBool()) && ok;
+            if (input.contains("solo")) ok = pmp->setPlaylistLaneSolo(lane, input.value("solo").toBool()) && ok;
+            if (!ok) return aiErr(id, AiErrorCode::Failed, "Could not change the playlist lane.");
+            int count = 0;
+            for (const auto& pl : pmp->placements(0))
+                if (pl.lane == lane) ++count;
+            return aiOk(id, playlistLaneJson(pmp->playlistLane(lane), count));
+        };
+        t.flags = mutatingFlags();
         tools.append(t);
     }
 
@@ -1059,6 +1288,13 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
         props["path"] = prop("string",
             "The audio file: a 'path' from find_samples (absolute), or its relative_path.");
         props["name"] = prop("string", "Channel (track) name. Default: the file name without extension.");
+        {
+            QJsonObject mode = prop("string",
+                "'one_shot' (default): each note plays the whole sample (drums). 'chop': the note length "
+                "cuts the sample (chopped snare flurries, vocal stutters, short stabs).");
+            mode["enum"] = QJsonArray{"one_shot", "chop"};
+            props["mode"] = mode;
+        }
         AiToolExtension t;
         t.definition = makeTool("add_sample_channel",
             "Adds a sample channel to the channel rack: a new MIDI track whose instrument is a sampler "
@@ -1079,10 +1315,14 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
             if (!track)
                 return aiErr(id, AiErrorCode::Failed,
                              error.isEmpty() ? QStringLiteral("Could not add the sample channel.") : error);
+            if (input.value("mode").toString() == QLatin1String("chop"))
+                pmp->setChannelPlayback(track->itemID, PatternManager::SamplePlayback::Chop);
             return aiOk(id, QJsonObject{{"track_id", ids::of(track)},
                                         {"name", trackName(track)},
                                         {"sample", pmp->channelSamplePath(track->itemID)},
-                                        {"root_note", pmp->channelRootNote(track->itemID)}});
+                                        {"root_note", pmp->channelRootNote(track->itemID)},
+                                        {"mode", pmp->channelPlayback(track->itemID) == PatternManager::SamplePlayback::Chop
+                                                     ? "chop" : "one_shot"}});
         };
         t.flags = mutatingFlags();
         tools.append(t);
@@ -1114,6 +1354,37 @@ QVector<AiToolExtension> patternToolExtensions(PatternManager& pm, AiToolExecuto
             return aiOk(id, QJsonObject{{"track_id", ids::of(ch.track)},
                                         {"name", trackName(ch.track)},
                                         {"sample", pmp->channelSamplePath(ch.track->itemID)}});
+        };
+        t.flags = mutatingFlags();
+        tools.append(t);
+    }
+
+    // ── set_channel_playback ────────────────────────────────────────────────
+    {
+        QJsonObject props;
+        props["track"] = trackRefSchema();
+        QJsonObject mode = prop("string",
+            "'one_shot': each note plays the whole sample. 'chop': the note length cuts the sample "
+            "(use short notes for stutters and flurries).");
+        mode["enum"] = QJsonArray{"one_shot", "chop"};
+        props["mode"] = mode;
+        AiToolExtension t;
+        t.definition = makeTool("set_channel_playback",
+            "Sets how a sample channel plays its sample: 'one_shot' (whole sample per note, the default for "
+            "drums) or 'chop' (the note's length cuts the sample: chopped snare rolls, vocal stutters). "
+            "Returns {track_id, mode}.",
+            props, {"track", "mode"});
+        t.handler = [pmp, exp](const QJsonObject& input, const QString& id) -> AiToolResult {
+            if (auto e = checkEditable(*exp, id, true)) return *e;
+            auto ch = lookupChannel(*exp, input, id);
+            if (ch.error) return *ch.error;
+            const bool chop = input.value("mode").toString() == QLatin1String("chop");
+            PatternManager::ScopedExternalTransaction tx(*pmp);
+            if (!pmp->setChannelPlayback(ch.track->itemID, chop ? PatternManager::SamplePlayback::Chop
+                                                                : PatternManager::SamplePlayback::OneShot))
+                return aiErr(id, AiErrorCode::InvalidArgument,
+                             "That channel is not a sample channel (its instrument is not a sampler).");
+            return aiOk(id, QJsonObject{{"track_id", ids::of(ch.track)}, {"mode", chop ? "chop" : "one_shot"}});
         };
         t.flags = mutatingFlags();
         tools.append(t);

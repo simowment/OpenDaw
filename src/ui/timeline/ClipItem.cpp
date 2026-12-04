@@ -16,6 +16,14 @@
 
 namespace OpenDaw {
 
+te::AudioTrack* ClipItem::trackForIndex(int index) const
+{
+    if (trackForIndexFunc_) return trackForIndexFunc_(index);
+    if (!editMgr_) return nullptr;
+    auto tracks = editMgr_->getAudioTracksInDisplayOrder();
+    return index >= 0 && index < tracks.size() ? tracks[index] : nullptr;
+}
+
 ClipItem::ClipItem(te::Clip* clip, int trackIndex, double pixelsPerBeat,
                    double trackHeight, QGraphicsItem* parent)
     : QGraphicsRectItem(parent), clip_(clip), trackIndex_(trackIndex),
@@ -1058,9 +1066,8 @@ void ClipItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
 
             auto newStartTime = ts.toTime(tracktion::BeatPosition::fromBeats(newBeat));
             if (duplicateDragging_) {
-                auto tracks = editMgr_->getAudioTracksInDisplayOrder();
-                if (newTrack >= 0 && newTrack < tracks.size()) {
-                    if (auto* dstClipTrack = dynamic_cast<te::ClipTrack*>(tracks[newTrack])) {
+                if (auto* dstTrackForCopy = trackForIndex(newTrack)) {
+                    if (auto* dstClipTrack = dynamic_cast<te::ClipTrack*>(dstTrackForCopy)) {
                         if (auto* srcWave = dynamic_cast<te::WaveAudioClip*>(clip_)) {
                             auto srcFile = srcWave->getOriginalFile();
                             if (auto newClip = te::insertWaveClip(
@@ -1118,9 +1125,8 @@ void ClipItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
                 }
 
                 if (newTrack != trackIndex_) {
-                    auto tracks = editMgr_->getAudioTracksInDisplayOrder();
-                    if (newTrack >= 0 && newTrack < tracks.size()) {
-                        auto* dstTrack = tracks[newTrack];
+                    {
+                        auto* dstTrack = trackForIndex(newTrack);
                         if (dstTrack) {
                             bool dstIsMidi = editMgr_->isMidiTrack(dstTrack);
                             if (isMidiClip_ != dstIsMidi) {

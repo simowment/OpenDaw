@@ -533,6 +533,22 @@ AiToolResult AiToolExecutor::effectNotFound(const QString& toolUseId, const QJso
 
 // ── Track info helper ───────────────────────────────────────────────────────
 
+QJsonObject AiToolExecutor::audioDeviceJson() const
+{
+    const auto st = audioEngine_ ? audioEngine_->audioDeviceStatus() : audiodevice::Status{};
+    QJsonObject o;
+    o["type"] = st.type;
+    o["name"] = st.name;
+    o["running"] = st.running;
+    o["sample_rate"] = st.sampleRate;
+    o["buffer_size"] = st.bufferSize;
+    o["preferred_name"] = st.preferredName;
+    o["fallback"] = st.fallback;
+    o["suspended"] = st.suspended;
+    o["message"] = st.message;
+    return o;
+}
+
 static QJsonObject trackToJson(EditManager* mgr, te::AudioTrack* t, int index)
 {
     QJsonObject obj;
@@ -1536,6 +1552,10 @@ void AiToolExecutor::registerHandlers()
 
     handlers_["play"] = [this](const QJsonObject&, const QString& id) -> AiToolResult {
         if (!editMgr_ || !editMgr_->edit()) return err(id, Conflict, "No project loaded.");
+        // Without a running device the transport would sit at "playing" with
+        // a frozen clock and no sound.
+        if (const QString problem = editMgr_->audioOutputProblem(); !problem.isEmpty())
+            return err(id, Conflict, problem + ". See audio_device in get_transport_state.");
         editMgr_->transport().play(false);
         return ok(id, "Playback started.");
     };
@@ -1566,7 +1586,7 @@ void AiToolExecutor::registerHandlers()
     handlers_["set_position"] = [this](const QJsonObject& input, const QString& id) -> AiToolResult {
         if (!editMgr_ || !editMgr_->edit()) return err(id, Conflict, "No project loaded.");
         double secs = input["seconds"].toDouble();
-        editMgr_->transport().setPosition(tracktion::TimePosition::fromSeconds(secs));
+        editMgr_->seek(tracktion::TimePosition::fromSeconds(secs));
         return ok(id, QString("Position set to %1 seconds.").arg(secs, 0, 'f', 2));
     };
 
@@ -1578,6 +1598,7 @@ void AiToolExecutor::registerHandlers()
         state["recording"] = transport.isRecording();
         state["position_seconds"] = transport.getPosition().inSeconds();
         state["looping"] = transport.looping.get();
+        state["audio_device"] = audioDeviceJson();
         return ok(id, state);
     };
 

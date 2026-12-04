@@ -9,6 +9,7 @@
 #include "ui/sheetmusic/SheetMusicView.h"
 #include "ui/dialogs/ExportDialog.h"
 #include "ui/dialogs/AudioSettingsDialog.h"
+#include "engine/AudioDeviceController.h"
 #include "ui/video/VideoPlayerWidget.h"
 #include "ui/SplashScreen.h"
 #include "ui/looper/LooperWindow.h"
@@ -46,6 +47,7 @@
 #include <QCoreApplication>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QSignalBlocker>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -100,6 +102,9 @@ MainWindow::MainWindow(OpenDawApplication& app, QWidget* parent)
 
     // The timeline is the playlist: patterns and clips are arranged on it.
     timelineView_ = new TimelineView(&editMgr_, this);
+    // Pattern placements are drawn as one block per placement on the
+    // playlist's own lanes; channel tracks holding only pattern clips hide.
+    timelineView_->setPatternManager(&app_.patternManager());
     qDebug() << "[MainWindow] TimelineView created";
     playlistPanel_ = createPlaylistPanel();
     setCentralWidget(playlistPanel_);
@@ -131,6 +136,16 @@ MainWindow::MainWindow(OpenDawApplication& app, QWidget* parent)
 
     connect(timelineView_, &TimelineView::selectedClipsDeleted,
             this, &MainWindow::dropStaleEditorClips);
+    // Double-click on a pattern block: that pattern in the Channel Rack.
+    connect(timelineView_, &TimelineView::patternOpenRequested, this, [this](int) {
+        if (!channelRackDock_) return;
+        channelRackDock_->show();
+        channelRackDock_->raise();
+        if (channelRackDock_->isFloating()) channelRackDock_->activateWindow();
+    });
+    connect(timelineView_, &TimelineView::statusMessage, this, [this](const QString& text, int ms) {
+        statusBar()->showMessage(text, ms);
+    });
     connect(timelineView_, &TimelineView::splitHandsRequested,
             this, &MainWindow::onSplitPianoHands);
     // Removing tracks (or an AI batch) deletes clips without an editChanged.
@@ -298,10 +313,40 @@ void MainWindow::updateStatusBar()
         int buf = device->getCurrentBufferSizeSamples();
         sampleRateLabel_->setText(QString("%1 Hz").arg(static_cast<int>(sr)));
         bufferLabel_->setText(QString("%1 samples").arg(buf));
+    } else {
+        sampleRateLabel_->setText("-- Hz");
+        bufferLabel_->setText("-- samples");
     }
 
     int cpuPercent = static_cast<int>(dm.getCpuUsage() * 100.0f);
     cpuLabel_->setText(QString("CPU: %1%").arg(cpuPercent));
+}
+
+void MainWindow::updateAudioDeviceStatus(bool announce)
+{
+    if (!audioDeviceLabel_) return;
+    const auto st = app_.audioEngine().audioDeviceStatus();
+    auto& theme = ThemeManager::instance().current();
+    const bool problem = !st.running || st.fallback;
+    const QColor colour = !st.running ? theme.recordArm : st.fallback ? theme.meterYellow : theme.textDim;
+    audioDeviceLabel_->setStyleSheet(QString("color: %1; font-size: 10px; padding: 0 8px;%2")
+                                         .arg(colour.name(), problem ? " font-weight: bold;" : ""));
+    QString text = st.running ? st.name : (st.suspended ? QString("Audio engine off") : QString("No audio output"));
+    if (st.fallback) text += QString(" (fallback)");
+    audioDeviceLabel_->setText(text);
+    audioDeviceLabel_->setToolTip(st.message.isEmpty() ? QString("Audio output: %1").arg(st.name) : st.message);
+    if (transportBar_)
+        transportBar_->setAudioWarning(st.running || st.suspended ? QString() : st.message);
+    if (announce && !st.message.isEmpty() && !st.suspended)
+        statusBar()->showMessage(st.message, 15000);
+}
+
+void MainWindow::openAudioSettings()
+{
+    AudioSettingsDialog dlg(app_.audioEngine(), this);
+    dlg.exec();
+    updateStatusBar();
+    updateAudioDeviceStatus(false);
 }
 
 void MainWindow::applyGlobalStyle()
@@ -609,11 +654,7 @@ void MainWindow::createMenus()
             aiChatWidget_->openSettings();
     });
     editMenu->addSeparator();
-    editMenu->addAction("&Audio Settings...", this, [this]() {
-        AudioSettingsDialog dlg(app_.audioEngine(), this);
-        dlg.exec();
-        updateStatusBar();
-    });
+    editMenu->addAction("&Audio Settings...", this, &MainWindow::openAudioSettings);
     editMenu->addSeparator();
     editMenu->addAction("Scan &VST Plugins...", this,
         &MainWindow::onScanVstPlugins);
@@ -714,6 +755,19 @@ void MainWindow::createMenus()
         if (timelineView_) timelineView_->toggleVideoLane();
     });
     videoLaneAction->setCheckable(true);
+    auto* channelTracksAction = viewMenu->addAction("Show C&hannel Tracks in Playlist");
+    channelTracksAction->setCheckable(true);
+    channelTracksAction->setChecked(timelineView_ && timelineView_->showChannelTracks());
+    channelTracksAction->setToolTip("Show the channels' own tracks in the playlist too (their pattern "
+                                    "clips, automation lanes, takes). Off: one block per pattern placement.");
+    connect(channelTracksAction, &QAction::toggled, this, [this](bool on) {
+        if (timelineView_) timelineView_->setShowChannelTracks(on);
+    });
+    if (timelineView_)
+        connect(timelineView_, &TimelineView::showChannelTracksChanged, channelTracksAction, [channelTracksAction](bool on) {
+            QSignalBlocker block(channelTracksAction);
+            channelTracksAction->setChecked(on);
+        });
     connect(viewMenu, &QMenu::aboutToShow, this, [this, markerLaneAction, videoLaneAction]() {
         markerLaneAction->setChecked(timelineView_ && timelineView_->isMarkerTempoLaneVisible());
         videoLaneAction->setChecked(timelineView_ && timelineView_->isVideoLaneVisible());
@@ -1452,11 +1506,38 @@ void MainWindow::createStatusBar()
         updateAgentApiLabel(api->clientCount());
     }
 
+    // The output device; in the warning colour while playing through a
+    // fallback or with no device at all (the message says which).
+    audioDeviceLabel_ = new QLabel(this);
+    audioDeviceLabel_->setAccessibleName("Audio Output Device");
+    audioDeviceLabel_->setStyleSheet(labelStyle);
+    status->addPermanentWidget(audioDeviceLabel_);
+
     status->addPermanentWidget(sampleRateLabel_);
     status->addPermanentWidget(bufferLabel_);
     status->addPermanentWidget(cpuLabel_);
 
     status->showMessage("Ready");
+
+    if (auto* devices = app_.audioEngine().audioDevices()) {
+        connect(devices, &AudioDeviceController::statusChanged, this, [this]() {
+            updateAudioDeviceStatus(true);
+            updateStatusBar();
+        });
+        connect(devices, &AudioDeviceController::deviceSwitched, this, [this](const QString& text) {
+            statusBar()->showMessage(text, 10000);
+        });
+    }
+    connect(&editMgr_, &EditManager::playbackBlocked, this, [this](const QString& reason) {
+        statusBar()->showMessage(reason, 15000);
+        updateAudioDeviceStatus(false);
+    });
+    connect(transportBar_, &TransportBar::statusMessage, this, [this](const QString& text, int ms) {
+        statusBar()->showMessage(text, ms);
+    });
+    connect(transportBar_, &TransportBar::audioSettingsRequested, this, &MainWindow::openAudioSettings);
+    // Announced at start too: a fallback chosen before the window existed.
+    updateAudioDeviceStatus(true);
 
     statusBarTimer_ = new QTimer(this);
     connect(statusBarTimer_, &QTimer::timeout, this, &MainWindow::updateStatusBar);
@@ -1812,6 +1893,28 @@ QWidget* MainWindow::createPlaylistPanel()
     hint->setFont(hf);
     h->addWidget(hint);
     h->addStretch(1);
+
+    auto* channelTracksBtn = new QToolButton(header);
+    channelTracksBtn->setAccessibleName("Show Channel Tracks");
+    channelTracksBtn->setText("Channel tracks");
+    channelTracksBtn->setToolTip("Show the channels' own tracks in the playlist too (their pattern clips, "
+                                 "automation lanes, takes). Off: one block per pattern placement, FL style.");
+    channelTracksBtn->setIcon(icons::glyphIcon(icons::materialIcons(14), icons::mi::ViewList,
+                                               theme.accentLight, 14));
+    channelTracksBtn->setIconSize(QSize(14, 14));
+    channelTracksBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    channelTracksBtn->setFocusPolicy(Qt::NoFocus);
+    channelTracksBtn->setFixedHeight(20);
+    channelTracksBtn->setCheckable(true);
+    channelTracksBtn->setChecked(timelineView_->showChannelTracks());
+    channelTracksBtn->setStyleSheet(QString("QToolButton:checked { background: %1; color: %2; }")
+                                        .arg(theme.surfaceLight.name(), theme.text.name()));
+    connect(channelTracksBtn, &QToolButton::toggled, timelineView_, &TimelineView::setShowChannelTracks);
+    connect(timelineView_, &TimelineView::showChannelTracksChanged, channelTracksBtn, [channelTracksBtn](bool on) {
+        QSignalBlocker block(channelTracksBtn);
+        channelTracksBtn->setChecked(on);
+    });
+    h->addWidget(channelTracksBtn);
 
     auto* placeBtn = new QToolButton(header);
     placeBtn->setAccessibleName("Place Current Pattern");

@@ -308,6 +308,31 @@ calls while they run and fail with `BUSY` while another render or a
 recording is in progress. The bridge waits up to `--timeout` seconds
 (default 600) for an answer.
 
+## Audio output device
+
+Real-time playback (`play`, the Channel Rack loop) needs a running output
+device; offline renders do not. `get_transport_state` reports it:
+
+```text
+audio_device {type, name, running, sample_rate, buffer_size,
+              preferred_name, fallback, suspended, message}
+```
+
+- `name` / `type`: the output playing now (`""` when none runs).
+- `preferred_name`: the device the user chose (Audio Settings, or the saved
+  setup), kept while it is unavailable.
+- `fallback: true`: the preferred device is missing (a Bluetooth headset that
+  is off) or would not open, so OpenDaw plays through another output (the
+  system default of the same driver type, else any that opens). It switches
+  back by itself, stopping playback, when the preferred device returns.
+- `running: false`: nothing can be heard. `play` then fails with `CONFLICT`
+  and `message` says why (e.g. "No audio output device — open Edit > Audio
+  Settings"). `suspended: true`: the audio engine was turned off with the
+  transport bar's power button.
+- When the device in use goes away, stops or stops calling back during
+  playback, the transport stops (it never stays "playing" with a frozen
+  position).
+
 ## Examples
 
 Raw session through the bridge (one line each; `>` is what you send):
@@ -331,6 +356,33 @@ run_batch          {"commands":[
                      {"tool":"place_pattern","input":{"pattern":"pattern:1","start_bar":1}}]}
 render_region      {"start_beat":0,"end_beat":4,"tracks":["track:1043"]}  -> {"path":"...wav","analysis":{...}}
 ```
+
+Playlist lanes: the playlist shows every placement as one block on a
+playlist lane (FL Studio's playlist tracks; lane 0 = "Playlist 1"). A pattern's placements default to the lane of its
+index (Pattern 1 on lane 0, ...); `place_pattern {lane}` picks one,
+`move_pattern_placement {placement_id, start_bar|start_beat, lane}` moves a
+placement (all its channel clips together), `duplicate_pattern_placement
+{placement_id, start_bar|start_beat, lane}` adds a linked copy (default: right
+after the source, same lane). `get_pattern` and `list_patterns` report each
+placement's `lane`.
+
+Lane settings: every lane has a name, a colour, mute and solo (saved with the
+project, `OpenDaw_PLAYLIST_LANES` in the Edit; one undo step per call).
+
+- `list_playlist_lanes {}` → `{lanes:[{lane, name, custom_name, color, muted,
+  solo, effectively_muted, placement_count}], any_solo}`, lanes 0 to the last
+  one used by a placement or holding settings. `color` is `"#rrggbb"` or
+  `null` (the theme's default). `effectively_muted` = `muted || (any_solo &&
+  !solo)`: what you hear.
+- `set_playlist_lane {lane, name?, color?, muted?, solo?}` (at least one of
+  the four). `name: ""` restores "Playlist <lane+1>", `color: ""` the default;
+  a malformed colour is `INVALID_ARGUMENT`. Returns the lane as listed.
+
+Mute and solo are audible: every clip of every placement on an effectively
+muted lane is muted (Tracktion clip mute, undoable), and it stays so when the
+pattern is edited (its clips are regenerated), when a placement is placed,
+moved or duplicated onto the lane, and is lifted when it moves off. Pattern
+mode (the Channel Rack's live loop) ignores lane mutes.
 
 Python (see the file's `__main__` for the full demo):
 

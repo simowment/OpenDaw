@@ -135,3 +135,4 @@ Write-Host "OpenDaw $version is installed." -ForegroundColor Green
 Write-Host "  Start it from the Start Menu or the desktop shortcut."
 Write-Host "  For Claude Code: claude mcp add opendaw -- `"$Dest\opendaw-mcp.exe`" --launch"
 Write-Host "  Uninstall from Settings > Apps > Installed apps > OpenDaw."
+exit 0   # robocopy's 1-7 "success" codes would otherwise leak out as a failure

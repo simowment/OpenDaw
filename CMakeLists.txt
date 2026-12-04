@@ -102,6 +102,8 @@ set(OPENDAW_DEFS
 set(OpenDawCore_SOURCES
     src/app/JuceQtBridge.h          src/app/JuceQtBridge.cpp
     src/engine/AudioEngine.h        src/engine/AudioEngine.cpp
+    src/engine/AudioDevicePolicy.h  src/engine/AudioDevicePolicy.cpp
+    src/engine/AudioDeviceController.h src/engine/AudioDeviceController.cpp
     src/engine/LoudnessMeter.h      src/engine/LoudnessMeter.cpp
     src/engine/LooperPlugin.h       src/engine/LooperPlugin.cpp
     src/engine/LooperEngine.h       src/engine/LooperEngine.cpp
@@ -114,6 +116,7 @@ set(OpenDawCore_SOURCES
     src/utils/WaveformCache.h       src/utils/WaveformCache.cpp
     src/utils/ThemeManager.h        src/utils/ThemeManager.cpp
     src/utils/FFmpegUtils.h         src/utils/FFmpegUtils.cpp
+    src/utils/ProcessUtils.h        src/utils/ProcessUtils.cpp
     src/ai/AiTypes.h
     src/ai/AiIds.h
     src/ai/AiToolExtensions.h
@@ -198,6 +201,9 @@ set(OpenDaw_SOURCES
     src/ui/timeline/EditTool.h src/ui/timeline/EditTool.cpp
     src/ui/timeline/MarkerTempoLane.h     src/ui/timeline/MarkerTempoLane.cpp
     src/ui/timeline/FolderHeaderWidget.h  src/ui/timeline/FolderHeaderWidget.cpp
+    src/ui/timeline/PlaylistLanes.h       src/ui/timeline/PlaylistLanes.cpp
+    src/ui/timeline/PatternBlockItem.h    src/ui/timeline/PatternBlockItem.cpp
+    src/ui/timeline/PatternLaneHeader.h   src/ui/timeline/PatternLaneHeader.cpp
     src/ui/mixer/MixerView.h        src/ui/mixer/MixerView.cpp
     src/ui/mixer/ChannelStrip.h     src/ui/mixer/ChannelStrip.cpp
     src/ui/mixer/SendsPanel.h       src/ui/mixer/SendsPanel.cpp
@@ -464,7 +470,30 @@ if(OPENDAW_BUILD_TESTS)
         # Widget-free Channel Rack logic (tst_ChannelRackFl).
         src/ui/channelrack/ChannelSound.h src/ui/channelrack/ChannelSound.cpp
         # Typing keyboard (tst_TypingKeyboard; needs a QApplication).
-        src/ui/TypingKeyboard.h src/ui/TypingKeyboard.cpp)
+        src/ui/TypingKeyboard.h src/ui/TypingKeyboard.cpp
+        # The playlist (TimelineView) and what it needs, for the offscreen
+        # widget checks of tst_PlaylistLanes.
+        src/ui/timeline/PlaylistLanes.h src/ui/timeline/PlaylistLanes.cpp
+        src/ui/timeline/PatternBlockItem.h src/ui/timeline/PatternBlockItem.cpp
+        src/ui/timeline/PatternLaneHeader.h src/ui/timeline/PatternLaneHeader.cpp
+        src/ui/timeline/TimelineView.h src/ui/timeline/TimelineView.cpp
+        src/ui/timeline/TimeRuler.h src/ui/timeline/TimeRuler.cpp
+        src/ui/timeline/ClipItem.h src/ui/timeline/ClipItem.cpp
+        src/ui/timeline/GridSnapper.h src/ui/timeline/GridSnapper.cpp
+        src/ui/timeline/TrackHeaderWidget.h src/ui/timeline/TrackHeaderWidget.cpp
+        src/ui/timeline/AutomationLaneItem.h src/ui/timeline/AutomationLaneItem.cpp
+        src/ui/timeline/AutomationPointItem.h src/ui/timeline/AutomationPointItem.cpp
+        src/ui/timeline/AutomationLaneHeader.h src/ui/timeline/AutomationLaneHeader.cpp
+        src/ui/timeline/TakeLanes.h src/ui/timeline/TakeLanes.cpp
+        src/ui/timeline/RecordingPreview.h src/ui/timeline/RecordingPreview.cpp
+        src/ui/timeline/EditTool.h src/ui/timeline/EditTool.cpp
+        src/ui/timeline/MarkerTempoLane.h src/ui/timeline/MarkerTempoLane.cpp
+        src/ui/timeline/FolderHeaderWidget.h src/ui/timeline/FolderHeaderWidget.cpp
+        src/ui/timeline/VideoTrackLane.h src/ui/timeline/VideoTrackLane.cpp
+        src/video/VideoThumbnailCache.h src/video/VideoThumbnailCache.cpp
+        src/ui/controls/RotaryKnob.h src/ui/controls/RotaryKnob.cpp
+        src/ui/controls/LevelMeter.h src/ui/controls/LevelMeter.cpp
+        src/ui/effects/PluginEditorWindow.h src/ui/effects/PluginEditorWindow.cpp)
     opendaw_use_core(OpenDawTests)
     target_include_directories(OpenDawTests PRIVATE ${CMAKE_SOURCE_DIR}/tests)
     target_compile_definitions(OpenDawTests PRIVATE

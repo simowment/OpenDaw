@@ -1,9 +1,11 @@
 #include "EditManager.h"
+#include "AudioDeviceController.h"
 #include <QCoreApplication>
 #include "LooperEngine.h"
 #include "instruments/SoundFontInstrument.h"
 #include "utils/FFmpegUtils.h"
 #include "utils/ThemeManager.h"
+#include "utils/ProcessUtils.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <tracktion_engine/tracktion_engine.h>
 #include <QDebug>
@@ -44,14 +46,155 @@ static bool hasMidiClips(te::AudioTrack* track)
     return false;
 }
 
+// Any change to the project's content, so an untouched Untitled project can
+// be told apart. The engine's own writes are not content: the transport
+// state (position etc., which Tracktion even records in the undo history)
+// and the Edit's "last change" stamp. Missing a change here would skip an
+// autosave, so everything else counts.
+struct EditManager::ContentWatcher : juce::ValueTree::Listener {
+    juce::ValueTree state;
+    bool touched = false;
+
+    static bool ignored(const juce::ValueTree& tree, const juce::Identifier& property)
+    {
+        if (property == te::IDs::lastSignificantChange) return true;
+        for (auto t = tree; t.isValid(); t = t.getParent())
+            if (t.hasType(te::IDs::TRANSPORT)) return true;
+        return false;
+    }
+    void valueTreePropertyChanged(juce::ValueTree& t, const juce::Identifier& p) override
+    {
+        if (!ignored(t, p)) { if (!touched) qDebug() << "[TMPWATCH] prop" << t.getType().toString().toRawUTF8() << p.toString().toRawUTF8() << t.getParent().getType().toString().toRawUTF8(); touched = true; }
+    }
+    void valueTreeChildAdded(juce::ValueTree& parent, juce::ValueTree& c) override
+    {
+        if (!ignored(parent, {})) { if (!touched) qDebug() << "[TMPWATCH] add" << parent.getType().toString().toRawUTF8() << c.getType().toString().toRawUTF8(); touched = true; }
+    }
+    void valueTreeChildRemoved(juce::ValueTree& parent, juce::ValueTree&, int) override
+    {
+        if (!ignored(parent, {})) touched = true;
+    }
+    void valueTreeChildOrderChanged(juce::ValueTree& parent, int, int) override
+    {
+        if (!ignored(parent, {})) touched = true;
+    }
+};
+
 EditManager::EditManager(AudioEngine& engine, QObject* parent)
     : QObject(parent), audioEngine_(engine)
 {
     connect(&autosaveTimer_, &QTimer::timeout, this, &EditManager::performAutosave);
     connect(&recordWatchTimer_, &QTimer::timeout, this, &EditManager::checkPostRoll);
+    connect(&endOfSongTimer_, &QTimer::timeout, this, &EditManager::checkEndOfSong);
+    connect(&endOfSongTimer_, &QTimer::timeout, this, &EditManager::checkAudioOutput);
+    endOfSongTimer_.start(50);
     recordingListener_ = std::make_unique<RecordingListener>(*this);
     looper_ = std::make_unique<LooperEngine>(*this);
     createDefaultEdit();
+}
+
+void EditManager::checkEndOfSong()
+{
+    const double prev = std::exchange(endOfSongLastPos_, -1.0);
+    if (!stopAtEndOfSong_ || !edit_ || renderInProgress_) return;
+    auto& transport = edit_->getTransport();
+    if (!transport.isPlaying() || transport.isRecording() || transport.looping) return;
+    const double pos = transport.getPosition().inSeconds();
+    endOfSongLastPos_ = pos;
+    const double end = edit_->getLength().inSeconds();      // end of the last clip
+    // A short grace period lets the last hit's release ring out.
+    const double stopAt = end + 0.25;
+    // Armed whenever the playhead is seen before the end; a new playback
+    // and every seek start disarmed. So playback started (or seeked) past
+    // the end - a playhead left out there, a ruler click or drag past it -
+    // keeps rolling, while playback that was before the end stops once it
+    // is past it, also when the end moved behind the playhead (the last
+    // block deleted while playing).
+    if (prev < 0.0) {                                       // first check of this playback, or after seek()
+        endOfSongClock_.start();
+        endOfSongArmed_ = false;
+    } else {
+        const double elapsed = double(endOfSongClock_.restart()) / 1000.0;
+        // A jump playback could not have made, from a seek that did not
+        // go through seek(), counts as one too.
+        if (std::abs((pos - prev) - elapsed) > kEndOfSongSeekTolerance)
+            endOfSongArmed_ = false;
+    }
+    if (pos < stopAt) { endOfSongArmed_ = true; return; }
+    if (end <= 0.0 || !endOfSongArmed_) return;             // empty project, or started past the end: keep rolling
+    endOfSongLastPos_ = -1.0;
+    endOfSongArmed_ = false;
+    transport.stop(false, false);
+    transport.setPosition(tracktion::TimePosition());
+    emit transportStateChanged();
+}
+
+void EditManager::seek(tracktion::TimePosition position)
+{
+    if (!edit_) return;
+    edit_->getTransport().setPosition(position);
+    // The next end-of-song check starts over from here (armed only if
+    // this is before the end), so a click or a drag across the end never
+    // reads as playback running into it.
+    endOfSongLastPos_ = -1.0;
+}
+
+QString EditManager::audioOutputProblem() const
+{
+    return audioEngine_.audioOutputProblem();
+}
+
+void EditManager::checkAudioOutput()
+{
+    // Playing without a running device: no audio callback, so the clock
+    // never moves and nothing is heard. Stop instead of "playing" forever.
+    // A few ticks of grace cover a device that is just (re)starting.
+    if (!edit_ || renderInProgress_ || !edit_->getTransport().isPlaying()) {
+        noOutputTicks_ = 0;
+        return;
+    }
+    const QString problem = audioOutputProblem();
+    if (problem.isEmpty()) {
+        noOutputTicks_ = 0;
+        return;
+    }
+    if (++noOutputTicks_ < kNoOutputGraceTicks)
+        return;
+    noOutputTicks_ = 0;
+    stopForAudioDeviceLoss(problem);
+}
+
+void EditManager::stopForAudioDeviceLoss(const QString& reason)
+{
+    if (!edit_) return;
+    auto& transport = edit_->getTransport();
+    if (transport.isPlaying() || transport.isRecording()) {
+        qWarning() << "[audio] stopping the transport:" << reason;
+        transport.stop(false, false);
+        emit transportStateChanged();
+    }
+    emit playbackBlocked(reason);
+}
+
+void EditManager::watchAudioDevices(AudioDeviceController* devices)
+{
+    if (!devices) return;
+    connect(devices, &AudioDeviceController::playbackInterrupted,
+            this, &EditManager::stopForAudioDeviceLoss, Qt::UniqueConnection);
+    // Queued: runs after the controller finished switching.
+    connect(devices, &AudioDeviceController::deviceSwitched, this,
+            &EditManager::reattachAudioDevices, Qt::QueuedConnection);
+}
+
+void EditManager::reattachAudioDevices()
+{
+    if (engineSuspended_) return;
+    auto& dm = audioEngine_.deviceManager();
+    dm.rescanWaveDeviceList();
+    dm.dispatchPendingUpdates();   // the new WaveInput/OutputDevices, and prepareToStart()
+    if (!edit_) return;
+    enableAllWaveInputDevices();
+    edit_->getTransport().ensureContextAllocated();
 }
 
 EditManager::~EditManager()
@@ -64,6 +207,7 @@ void EditManager::teardownCurrentEdit()
 {
     if (!edit_) return;
 
+    watchContent(false);
     qDebug() << "[teardown] emitting aboutToChangeEdit";
     emit aboutToChangeEdit();
     if (looper_) looper_->detach();
@@ -214,6 +358,7 @@ void EditManager::createDefaultEdit()
     currentFile_ = juce::File();
     edit_->getUndoManager().clearUndoHistory();
     hasUnsavedChanges_ = false;
+    watchContent(true);
     qDebug() << "[createDefaultEdit] emitting signals";
     emit editChanged();
     emit tracksChanged();
@@ -280,6 +425,7 @@ bool EditManager::loadEdit(const juce::File& file)
 
     edit_->getUndoManager().clearUndoHistory();
     hasUnsavedChanges_ = false;
+    watchContent(true);
     qDebug() << "[loadEdit] emitting editChanged";
     emit editChanged();
     qDebug() << "[loadEdit] emitting tracksChanged";
@@ -466,6 +612,7 @@ void EditManager::suspendEngine()
         t.stop(false, false);
 
     t.freePlaybackContext();
+    audioEngine_.setDevicesSuspended(true);   // closed on purpose, not a lost device
     audioEngine_.deviceManager().deviceManager.closeAudioDevice();
     engineSuspended_ = true;
 }
@@ -475,6 +622,7 @@ void EditManager::resumeEngine()
     if (!engineSuspended_) return;
 
     audioEngine_.setDefaultAudioDevice();
+    audioEngine_.setDevicesSuspended(false);
     audioEngine_.restoreSavedAudioSettings();
     audioEngine_.enableAllMidiInputDevices();
 
@@ -3509,11 +3657,51 @@ void EditManager::stopAutosave()
     autosaveTimer_.stop();
 }
 
-void EditManager::performAutosave()
+void EditManager::setAutosaveHeld(bool held)
+{
+    if (autosaveHeld_ == held) return;
+    autosaveHeld_ = held;
+    // A full interval from now on, not a tick right after recovery.
+    if (!held && autosaveTimer_.isActive())
+        autosaveTimer_.start(60000);
+}
+
+bool EditManager::shouldAutosave() const
 {
     // Saving flushes plugin state, which races with an export rendering the
     // same Edit on a worker thread; the next tick will catch up.
-    if (!edit_ || renderInProgress_) return;
+    if (!edit_ || renderInProgress_ || autosaveHeld_) return false;
+    // A new, untouched Untitled project has nothing to recover; saving it
+    // would only leave an "untitled" autosave for the next start to offer.
+    if (currentFile_ == juce::File() && !hasUnsavedChanges_ && !(contentWatcher_ && contentWatcher_->touched))
+        return false;
+    return true;
+}
+
+void EditManager::watchContent(bool on)
+{
+    if (contentWatcher_ && contentWatcher_->state.isValid())
+        contentWatcher_->state.removeListener(contentWatcher_.get());
+    if (!on || !edit_) {
+        if (contentWatcher_) contentWatcher_->state = {};
+        return;
+    }
+    if (!contentWatcher_) contentWatcher_ = std::make_unique<ContentWatcher>();
+    contentWatcher_->touched = false;
+    contentWatcher_->state = edit_->state;
+    contentWatcher_->state.addListener(contentWatcher_.get());
+}
+
+bool EditManager::autosaveNow()
+{
+    if (!shouldAutosave()) return false;
+    performAutosave();
+    return true;
+}
+
+void EditManager::performAutosave()
+{
+    if (!shouldAutosave()) return;
 
     auto dir = autosaveDir();
     auto id = autosaveFileId();
@@ -3541,6 +3729,8 @@ void EditManager::performAutosave()
     else
         sidecar["originalPath"] = QString();
     sidecar["timestamp"] = QDateTime::currentDateTime().toString(Qt::ISODate);
+    // Lets another OpenDaw window tell this live session from a crashed one.
+    sidecar["pid"] = QCoreApplication::applicationPid();
 
     QFile jsonFile(sidecarPath);
     if (jsonFile.open(QIODevice::WriteOnly))
@@ -3574,6 +3764,10 @@ QList<EditManager::RecoveryInfo> EditManager::findRecoveryFiles()
             auto obj = doc.object();
             info.originalPath = obj["originalPath"].toString();
             info.timestamp = obj["timestamp"].toString();
+            // Still being written by another running window: not a crashed
+            // session, so neither offer it nor let the caller delete it.
+            if (isOtherLiveInstance(obj["pid"].toInteger()))
+                continue;
         }
 
         results.append(info);

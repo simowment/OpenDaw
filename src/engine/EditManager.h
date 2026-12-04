@@ -10,6 +10,7 @@
 #include <QList>
 #include <QVector>
 #include <QTimer>
+#include <QElapsedTimer>
 #include <unordered_set>
 #include <map>
 #include <string>
@@ -19,6 +20,7 @@
 namespace OpenDaw {
 
 class LooperEngine;
+class AudioDeviceController;
 
 struct InputSource {
     juce::String deviceName;
@@ -396,6 +398,13 @@ public:
     void startAutosave();
     void stopAutosave();
     void clearAutosave();
+    // Held while session recovery is unresolved (the recovery dialog is up):
+    // no autosave tick writes anything until it is released.
+    void setAutosaveHeld(bool held);
+    bool autosaveHeld() const { return autosaveHeld_; }
+    // One autosave tick now. False when skipped: held, a render running, or
+    // a new Untitled project nobody touched yet (nothing to recover).
+    bool autosaveNow();
     static QString autosaveDir();
     struct RecoveryInfo {
         QString autosavePath;
@@ -475,7 +484,25 @@ public:
     void unfreezeTrack(te::AudioTrack& track);
     bool bounceTrackToAudio(te::AudioTrack& track);
 
+    // Audio output (see AudioDeviceController). Why playback would be silent
+    // now (no running device, engine off); empty while a device runs.
+    QString audioOutputProblem() const;
+    // Stops the transport (and recording) because the audio device went away
+    // or changed under it; emits playbackBlocked(reason).
+    void stopForAudioDeviceLoss(const QString& reason);
+    // Stops playback whenever `devices` reports it was interrupted, and
+    // re-attaches Tracktion's playback whenever it switched devices.
+    void watchAudioDevices(AudioDeviceController* devices);
+    // After the audio device changed under the engine: rebuilds Tracktion's
+    // wave device list now (instead of on its async change message), enables
+    // the new device's inputs and makes sure the Edit has a playback context
+    // on it. Nothing while the engine is off on purpose.
+    void reattachAudioDevices();
+
 signals:
+    // Playback was stopped or refused because no audio device runs; `reason`
+    // is a status-bar line.
+    void playbackBlocked(const QString& reason);
     void trackFreezeStateChanged(te::AudioTrack* track);
     void aboutToChangeEdit();
     void editChanged();
@@ -540,7 +567,19 @@ private:
     // In the mix: not disconnected and not sent straight to another output.
     bool feedsMainMix(te::AudioTrack* track) const;
     void performAutosave();
+    bool shouldAutosave() const;
     QString autosaveFileId() const;
+    // Transport playing without a running audio device: stopped after a
+    // short grace period (checked on the end-of-song timer).
+    void checkAudioOutput();
+    int noOutputTicks_ = 0;
+    static constexpr int kNoOutputGraceTicks = 4;   // x 50 ms
+    bool autosaveHeld_ = false;
+    // Watches the Edit's state for content changes (an untouched Untitled
+    // project is not autosaved).
+    struct ContentWatcher;
+    std::unique_ptr<ContentWatcher> contentWatcher_;
+    void watchContent(bool on);
 
     AudioEngine& audioEngine_;
     // Declared before edit_ so it outlives the edit's looper plugins.
@@ -563,6 +602,30 @@ private:
     bool hasUnsavedChanges_ = false;
     bool engineSuspended_ = false;
     QTimer autosaveTimer_;
+    // Song playback stops by itself once the arrangement has nothing left to
+    // play (not while looping or recording, nor in an empty project).
+    // Only playback that was before the end stops there: playing from a
+    // position past the end, or seeking past it while playing, keeps rolling.
+    QTimer endOfSongTimer_;
+    QElapsedTimer endOfSongClock_;
+    double endOfSongLastPos_ = -1.0;   // position at the previous check; -1 when not playing / after seek()
+    bool endOfSongArmed_ = false;      // the playhead was before the end since playback started or last seeked
+    // How far (s) one check's advance may differ from the time that went by
+    // before it counts as a seek rather than playback. Seeks made through
+    // seek() are known anyway; this only catches others, and is wide enough
+    // that the engine's own position hiccups (graph rebuilds, its 20 ms
+    // position updates) never count.
+    static constexpr double kEndOfSongSeekTolerance = 1.0;
+    void checkEndOfSong();
+public:
+    // Moves the playhead (a user or tool seek). Use it instead of
+    // transport().setPosition() so a seek across the song end, while
+    // playing, is never taken for playback reaching it.
+    void seek(tracktion::TimePosition position);
+    void setStopAtEndOfSong(bool on) { stopAtEndOfSong_ = on; }
+    bool stopAtEndOfSong() const { return stopAtEndOfSong_; }
+private:
+    bool stopAtEndOfSong_ = true;
     QTimer recordWatchTimer_;   // post-roll stop while punch recording
     std::unique_ptr<RecordingListener> recordingListener_;
     struct FreezeState {

@@ -4,6 +4,7 @@
 #include "ui/dialogs/RecoveryDialog.h"
 #include "utils/ThemeManager.h"
 #include "engine/PatternManager.h"
+#include "engine/AudioDeviceController.h"
 #include "api/RenderService.h"
 #include "api/PatternTools.h"
 #include "api/CommandGateway.h"
@@ -46,12 +47,25 @@ bool OpenDawApplication::initialize()
 
     qDebug() << "[init] creating EditManager";
     editManager_ = std::make_unique<EditManager>(*audioEngine_);
+    // No autosave until session recovery is resolved (checkRecovery): a tick
+    // while the recovery dialog is up would save the empty Untitled project
+    // and offer it for recovery on the next start.
+    editManager_->setAutosaveHeld(true);
+    // A lost / switched audio device stops the transport instead of leaving
+    // it "playing" with a frozen clock.
+    editManager_->watchAudioDevices(audioEngine_->audioDevices());
     qDebug() << "[init] EditManager created";
     pluginScanner_ = std::make_unique<PluginScanner>(*audioEngine_);
 
     qDebug() << "[init] creating pattern sequencer";
     patternManager_ = std::make_unique<PatternManager>(*editManager_);
     patternPlayer_ = std::make_unique<PatternPlayer>(*patternManager_, *editManager_);
+    if (auto* devices = audioEngine_->audioDevices()) {
+        auto* player = patternPlayer_.get();
+        connect(devices, &AudioDeviceController::playbackInterrupted, player, [player]() {
+            if (player->isPlaying()) player->stop();
+        });
+    }
 
     // Tool modules contribute their tools to every AiToolExecutor (the in-app
     // chat's and the external agent gateway's). Register before any executor
@@ -117,6 +131,12 @@ void OpenDawApplication::stopAgentApi()
 
 void OpenDawApplication::checkRecovery(QWidget* splashToHide)
 {
+    // Autosave resumes once recovery is resolved, whichever way it goes.
+    struct ReleaseAutosave {
+        EditManager& em;
+        ~ReleaseAutosave() { em.setAutosaveHeld(false); }
+    } releaseAutosave{*editManager_};
+
     auto recoveryFiles = EditManager::findRecoveryFiles();
     if (recoveryFiles.isEmpty())
         return;
@@ -154,6 +174,7 @@ void OpenDawApplication::showMainWindow()
     // Start the agent API only now: after session recovery (which may replace
     // the Edit) and before the window, whose status bar shows the API state.
     startAgentApi();
+    editManager_->setAutosaveHeld(false);   // also when checkRecovery() was not called
 
     qDebug() << "[init] creating MainWindow";
     ThemeManager::instance().loadSaved();

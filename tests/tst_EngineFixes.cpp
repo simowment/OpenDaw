@@ -17,6 +17,9 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QCoreApplication>
 #include <QSignalSpy>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -348,6 +351,68 @@ private slots:
         const QJsonObject a = AudioFileAnalyzer::analyzeBuffer(sine(1.0, 0.5f), kRate, {});
         QCOMPARE(a.value("non_finite_samples").toDouble(), 0.0);
         QVERIFY(!hasWarningContaining(a, "non-finite"));
+    }
+
+    // A second window must not offer (and then delete) the autosave of a
+    // window that is still running; crashed sessions are still offered.
+    void recoverySkipsAutosavesOfLiveInstances()
+    {
+        const QString dir = EditManager::autosaveDir();
+        auto writeAutosave = [&](const QString& id, const QJsonObject& sidecar) {
+            QFile edit(dir + "/" + id + ".tracktionedit");
+            QVERIFY(edit.open(QIODevice::WriteOnly));
+            edit.write("<EDIT/>");
+            QFile json(dir + "/" + id + ".json");
+            QVERIFY(json.open(QIODevice::WriteOnly));
+            json.write(QJsonDocument(sidecar).toJson(QJsonDocument::Compact));
+        };
+        auto offered = [&](const QString& id) {
+            for (const auto& info : EditManager::findRecoveryFiles())
+                if (QFileInfo(info.autosavePath).completeBaseName() == id) return true;
+            return false;
+        };
+
+        // A short-lived process whose executable has this exe's file name. It
+        // ends by itself (nothing is killed): about 3 s, plenty for the
+        // checks made while it runs.
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString fakeExe = tmp.filePath(QFileInfo(QCoreApplication::applicationFilePath()).fileName());
+#ifdef Q_OS_WIN
+        QVERIFY(QFile::copy("C:/Windows/System32/ping.exe", fakeExe));
+        const QStringList args{"-n", "4", "127.0.0.1"};
+#else
+        QVERIFY(QFile::copy("/bin/sleep", fakeExe));
+        QFile(fakeExe).setPermissions(QFile::permissions(fakeExe) | QFileDevice::ExeOwner);
+        const QStringList args{"3"};
+#endif
+        QProcess other;
+        other.start(fakeExe, args);
+        QVERIFY(other.waitForStarted());
+        // Also when a check fails: let it end by itself rather than have
+        // ~QProcess kill it.
+        struct AwaitExit {
+            QProcess& p;
+            ~AwaitExit() { p.waitForFinished(15000); }
+        } awaitExit{other};
+        const qint64 livePid = other.processId();
+
+        writeAutosave("odtest_live", {{"originalPath", "live.tracktionedit"}, {"pid", livePid}});
+        writeAutosave("odtest_legacy", {{"originalPath", "legacy.tracktionedit"}});
+        writeAutosave("odtest_own", {{"originalPath", "own.tracktionedit"},
+                                     {"pid", QCoreApplication::applicationPid()}});
+
+        QVERIFY(!offered("odtest_live"));
+        QVERIFY(offered("odtest_legacy"));   // written before pids were recorded
+        QVERIFY(offered("odtest_own"));
+
+        QVERIFY(other.waitForFinished(15000));
+        QVERIFY(offered("odtest_live"));     // that window is gone: offer it now
+
+        for (const QString id : {"odtest_live", "odtest_legacy", "odtest_own"}) {
+            QFile::remove(dir + "/" + id + ".tracktionedit");
+            QFile::remove(dir + "/" + id + ".json");
+        }
     }
 };
 

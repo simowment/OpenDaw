@@ -1,4 +1,5 @@
 ﻿#include "AudioSettingsDialog.h"
+#include "engine/AudioDeviceController.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -38,6 +39,23 @@ AudioSettingsDialog::AudioSettingsDialog(AudioEngine& engine, QWidget* parent)
     form->addRow("Buffer Size:", bufferSizeCombo_);
 
     mainLayout->addWidget(group);
+
+    // Playing through a fallback: say so, and that the preferred device
+    // comes back by itself.
+    const auto status = engine_.audioDeviceStatus();
+    if (status.fallback || (!status.running && !status.preferredName.isEmpty())) {
+        auto* note = new QLabel(this);
+        note->setAccessibleName("Preferred device note");
+        note->setWordWrap(true);
+        note->setStyleSheet("font-size: 11px; color: #e8c43c; padding: 4px 8px;");
+        note->setText(status.running
+            ? QString("Your output device \"%1\" is not available, so OpenDaw plays through \"%2\" "
+                      "and switches back when it returns. Choose an output here to use it instead.")
+                  .arg(status.preferredName, status.name)
+            : QString("Your output device \"%1\" is not available and no other output could be "
+                      "opened. Choose an output here.").arg(status.preferredName));
+        mainLayout->addWidget(note);
+    }
 
     driverNote_ = new QLabel(this);
     driverNote_->setAccessibleName("Driver information note");
@@ -92,6 +110,10 @@ AudioSettingsDialog::AudioSettingsDialog(AudioEngine& engine, QWidget* parent)
 
     mainLayout->addLayout(btnLayout);
 
+    // The user is choosing: no automatic device switching meanwhile.
+    if (auto* devices = engine_.audioDevices())
+        devices->setPaused(true);
+
     connect(deviceTypeCombo_, &QComboBox::currentIndexChanged, this, [this]() {
         if (deviceTypeCombo_->currentIndex() < 0) return;
         auto& adm = engine_.deviceManager().deviceManager;
@@ -99,6 +121,7 @@ AudioSettingsDialog::AudioSettingsDialog(AudioEngine& engine, QWidget* parent)
         int idx = deviceTypeCombo_->currentIndex();
         if (idx >= 0 && idx < types.size()) {
             adm.setCurrentAudioDeviceType(types[idx]->getTypeName(), true);
+            adoptChosenDevice();
             populateOutputDevices();
             updateDriverNote();
         }
@@ -110,6 +133,21 @@ AudioSettingsDialog::AudioSettingsDialog(AudioEngine& engine, QWidget* parent)
     });
 
     populateDeviceTypes();
+}
+
+AudioSettingsDialog::~AudioSettingsDialog()
+{
+    if (auto* devices = engine_.audioDevices())
+        devices->setPaused(false);
+}
+
+void AudioSettingsDialog::adoptChosenDevice()
+{
+    // Picked here: the new preferred device (OpenDaw no longer switches back
+    // to the old one).
+    deviceChosen_ = true;
+    if (auto* devices = engine_.audioDevices())
+        devices->preferCurrentDevice();
 }
 
 void AudioSettingsDialog::populateDeviceTypes()
@@ -180,6 +218,7 @@ void AudioSettingsDialog::applyOutputDevice()
     adm.getAudioDeviceSetup(setup);
     setup.outputDeviceName = outputNames[idx];
     adm.setAudioDeviceSetup(setup, true);
+    adoptChosenDevice();
 
     juce::MessageManager::getInstance()->runDispatchLoopUntil(100);
 
@@ -291,13 +330,22 @@ void AudioSettingsDialog::applySettings()
     if (bufferSizeCombo_->currentIndex() >= 0)
         setup.bufferSize = bufferSizeCombo_->currentData().toInt();
 
-    auto error = adm.setAudioDeviceSetup(setup, true);
+    // Still on a fallback the user did not pick: apply the rate / buffer
+    // to it without making it the saved device, so the preferred one (and
+    // OpenDaw's switch back to it) is kept.
+    const bool keepPreferred = !deviceChosen_ && engine_.audioDeviceStatus().fallback;
+    auto error = adm.setAudioDeviceSetup(setup, !keepPreferred);
     if (error.isNotEmpty()) {
         QMessageBox::warning(this, "Audio Settings Error",
             QString("Failed to apply audio settings:\n%1")
                 .arg(QString::fromStdString(error.toStdString())));
         return;
     }
+
+    if (keepPreferred)
+        return;
+    if (auto* devices = engine_.audioDevices())
+        devices->preferCurrentDevice();
 
     QSettings settings;
     settings.setValue("audio/deviceType", deviceTypeCombo_->currentText());

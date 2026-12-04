@@ -419,7 +419,7 @@ QJsonArray AiToolDefs::allTools()
     // ── Transport ───────────────────────────────────────────────────────────
 
     tools.append(makeTool("play",
-        "Start playback.",
+        "Start playback. Refused with CONFLICT when no audio output device is running (see get_transport_state audio_device).",
         {}));
 
     tools.append(makeTool("stop",
@@ -439,7 +439,10 @@ QJsonArray AiToolDefs::allTools()
     }
 
     tools.append(makeTool("get_transport_state",
-        "Get the current transport state: playing/stopped/recording, position in seconds, and loop status.",
+        "Get the current transport state: playing/stopped/recording, position in seconds, loop status, "
+        "and audio_device {type, name, running, sample_rate, buffer_size, preferred_name, fallback, "
+        "suspended, message}. running=false means nothing can be heard (play is refused); "
+        "fallback=true means the user's preferred output (preferred_name) is unavailable and another one plays.",
         {}));
 
     // ── Analysis / Mix Intelligence ─────────────────────────────────────────

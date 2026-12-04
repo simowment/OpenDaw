@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "TimeRuler.h"
 #include "GridSnapper.h"
 #include "ClipItem.h"
@@ -12,7 +14,12 @@
 #include "EditTool.h"
 #include "MarkerTempoLane.h"
 #include "VideoTrackLane.h"
+#include "PatternBlockItem.h"
+#include "PatternLaneHeader.h"
+#include "PlaylistLanes.h"
 #include "engine/EditManager.h"
+#include <QPixmap>
+#include <QPointer>
 #include <QWidget>
 #include <QGraphicsView>
 #include <QGraphicsScene>
@@ -26,8 +33,11 @@
 #include <QLabel>
 #include <vector>
 #include <memory>
+#include <unordered_map>
 
 namespace OpenDaw {
+
+class PatternManager;
 
 class TimelineScene : public QGraphicsScene {
     Q_OBJECT
@@ -116,7 +126,27 @@ public:
     te::AudioTrack* selectedTrack() const { return selectedTrack_; }
     void rebuildClips();
 
+    // ── Pattern lanes (FL-style playlist tracks) ────────────────────────────
+    // With a pattern manager the playlist opens with a section of lanes
+    // ("Playlist 1", ...) where every pattern placement is drawn as ONE
+    // block, and the channel tracks that only hold pattern clips are hidden
+    // (see PlaylistLanes.h). The manager outlives the view.
+    void setPatternManager(PatternManager* patterns);
+    // Shows the hidden channel tracks again (for their automation lanes,
+    // takes...). Saved in QSettings playlist/showChannelTracks.
+    void setShowChannelTracks(bool show);
+    bool showChannelTracks() const { return showChannelTracks_; }
+    // Ids of the selected pattern blocks.
+    QVector<int> selectedPlacements() const;
+    int patternLaneCount() const { return patternLaneCount_; }
+    PatternLaneHeader* patternLaneHeader() const { return patternLaneHeader_; }
+
 signals:
+    // Double-click on a pattern block (or its "Open in Channel Rack"): the
+    // pattern was made the current one; the window shows the Channel Rack.
+    void patternOpenRequested(int patternId);
+    void showChannelTracksChanged(bool show);
+    void statusMessage(const QString& text, int timeoutMs);
     void snapModeChanged(SnapMode mode);
     void instrumentSelectRequested(te::AudioTrack* track);
     void splitHandsRequested(te::AudioTrack* track);
@@ -185,6 +215,48 @@ private:
     void clearMidiClipDrawPreview();
     void selectClipItem(te::Clip* clip);
     void selectTrack(te::AudioTrack* track);
+
+    // ── Pattern lanes ───────────────────────────────────────────────────────
+    // Display items the playlist shows: hidden channel tracks left out.
+    QVector<EditManager::DisplayItem> shownDisplayItems() const;
+    double patternLaneHeight() const;
+    double patternSectionHeight() const { return patternLaneCount_ * patternLaneHeight(); }
+    bool inPatternSection(double sceneY) const { return patternLaneCount_ > 0 && sceneY >= 0.0 && sceneY < patternSectionHeight(); }
+    int patternLaneAtSceneY(double sceneY) const;   // clamped to the lanes shown
+    PatternBlockItem* blockItemAt(QPointF scenePos) const;
+    void buildPatternBlocks(double sceneWidth, const std::vector<int>& selected);
+    QPixmap patternPreview(const Pattern& p, QSize size);
+    // Coalesced refresh after pattern signals: rebuilds only when what the
+    // lanes show (or which tracks are hidden) changed.
+    void schedulePatternRefresh();
+    QString patternViewKey() const;
+    void placeCurrentPatternAt(double sceneX, int lane);
+    void showPlacementMenu(int placementId, QPoint screenPos);
+    void showLaneMenu(int lane, double sceneX, QPoint screenPos);
+    // Runs a lane-settings change from the event loop (never inside the
+    // header's or a block's own event, which the refresh may delete).
+    void deferLaneEdit(std::function<void(PatternManager&)> edit, bool restartPlayback = false);
+    void chooseLaneColour(int lane);
+    void choosePatternColour(int patternId);
+    void openPattern(int patternId);
+    // One undo step (a new one unless newTransaction is false: then they join
+    // the current one); false when none was removed.
+    bool removePlacements(const QVector<int>& placementIds, bool newTransaction = true);
+
+    QPointer<PatternManager> patternMgr_;
+    bool showChannelTracks_ = false;
+    PatternLaneHeader* patternLaneHeader_ = nullptr;
+    std::vector<PatternBlockItem*> patternBlockItems_;
+    QVector<playlist::PatternBlock> patternBlocks_;   // as of the last rebuildLayout
+    QVector<PlaylistLaneInfo> patternLaneInfos_;      // settings of the lanes shown
+    int patternLaneCount_ = 0;                        // 0 = no lanes section
+    bool patternRefreshScheduled_ = false;
+    QString shownPatternKey_;
+    std::vector<int> pendingSelectedPlacements_;
+    struct PreviewCacheEntry { QString key; QPixmap pixmap; };
+    std::unordered_map<int, PreviewCacheEntry> previewCache_;
+    // Row state of tracks that are hidden for now (restored when shown again).
+    std::map<uint64_t, TrackLayoutInfo> stashedRows_;
 
     EditManager* editMgr_;
 

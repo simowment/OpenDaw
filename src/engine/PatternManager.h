@@ -18,6 +18,17 @@
 //    ValueTree with OpenDaw_patternId / OpenDaw_placementId, so every
 //    placement of a pattern is regenerated when the pattern is edited (linked
 //    instances). Removing all clips of a placement removes the placement.
+//  - Each placement sits on a playlist *lane* (FL Studio's playlist tracks:
+//    "Playlist 1", "Playlist 2", ...), stored as OpenDaw_playlistLane on every
+//    clip of the placement. The playlist draws a placement as one block on its
+//    lane; the channel tracks holding its clips are an engine detail (audio
+//    and mixer routing) and are hidden there. A placement without a stored
+//    lane (older projects) is on the lane of its pattern's index in
+//    patterns() (Pattern 1 on lane 0, ...); new placements default to it too.
+//    Cloning or deleting a pattern (which shifts those indices) first writes
+//    every placement's current lane onto its clips, so none changes lane.
+//    Lanes have settings of their own (name, colour, mute, solo; see
+//    "Playlist lane settings" below); a muted lane's placement clips are muted.
 //  - Editing the notes of a placement clip by hand (piano roll, AI note
 //    tools) writes them back into the pattern (beats -> steps, notes past the
 //    pattern end clipped) and regenerates the pattern's other placements. The
@@ -88,7 +99,19 @@ struct PatternPlacement {
     int placementId = 0;
     int patternId = 0;
     double startBeat = 0.0;
+    int lane = 0;                    // playlist lane (0 = "Playlist 1")
     QVector<te::EditItemID> clipIds; // one MIDI clip per channel used
+};
+
+// A playlist lane's own settings (FL Studio's playlist track header).
+struct PlaylistLaneInfo {
+    int lane = 0;
+    QString name;              // "Playlist <lane + 1>" unless renamed
+    bool customName = false;
+    QColor colour;             // invalid = not set (the UI uses the theme's lane colour)
+    bool muted = false;
+    bool solo = false;
+    bool effectivelyMuted = false; // muted, or another lane is soloed and this one is not
 };
 
 class PatternManager : public QObject {
@@ -119,6 +142,12 @@ public:
     // named after its old sample is renamed after the new one.
     bool setChannelSample(te::EditItemID trackId, const juce::File& sample, QString* error = nullptr);
     QString channelSamplePath(te::EditItemID trackId) const;  // empty unless a sample channel
+    // How a sample channel plays its sample: OneShot = to the end whatever
+    // the note length (drums); Chop = the note length cuts it (chopped snare
+    // flurries, vocal stutters). Kept on the channel across sample swaps.
+    enum class SamplePlayback { OneShot, Chop };
+    bool setChannelPlayback(te::EditItemID trackId, SamplePlayback mode);
+    SamplePlayback channelPlayback(te::EditItemID trackId) const;
     te::SamplerPlugin* channelSampler(te::EditItemID trackId) const; // null unless the instrument is a sampler
     static bool isAudioSampleFile(const juce::File& f);       // wav/aif/aiff/flac/ogg/mp3, readable
 
@@ -139,11 +168,64 @@ public:
     bool clearChannel(int patternId, te::EditItemID trackId);
 
     // ── Playlist placements ─────────────────────────────────────────────────
-    int placePattern(int patternId, double startBeat);  // returns placementId, 0 on failure
+    // Returns the placementId, 0 on failure. lane < 0: the pattern's default
+    // lane (its index in patterns()).
+    int placePattern(int patternId, double startBeat, int lane = -1);
     bool removePlacement(int placementId);
     QVector<PatternPlacement> placements(int patternId = 0) const; // 0 = all
+    // ── Playlist lanes (0 .. kMaxPlaylistLane) ──────────────────────────────
+    static constexpr int kMaxPlaylistLane = 499;
+    // The lane a placement is on (-1 when there is no such placement).
+    int placementLane(int placementId) const;
+    // The lane placements of a pattern get when none is given: the pattern's
+    // index in patterns() (-1 when there is no such pattern).
+    int defaultLane(int patternId) const;
+    // Moves every clip of a placement together to startBeat (clamped to >= 0)
+    // and, when lane >= 0, to that lane. One undo step ("Move Pattern
+    // Placement"); the stored placement start follows, so later pattern edits
+    // regenerate it where it now is. False when there is no such placement.
+    bool movePlacement(int placementId, double startBeat, int lane = -1);
+    // A new placement of the same pattern at startBeat (lane < 0: the source's
+    // lane). Returns its id, 0 on failure. One undo step.
+    int duplicatePlacement(int placementId, double startBeat, int lane = -1);
+    // Gives one placement its own copy of the pattern (clonePattern) and
+    // re-points the placement's clips to it, so editing it no longer changes
+    // the other placements. Returns the new pattern's id, 0 on failure. One
+    // undo step ("Make Pattern Unique").
+    int makePlacementUnique(int placementId);
     // Rebuilds the MIDI clips of every placement of a pattern from its steps.
     void regeneratePlacements(int patternId);
+
+    // ── Playlist lane settings (name, colour, mute, solo) ───────────────────
+    // Stored in the Edit state (OpenDaw_PLAYLIST_LANES { LANE { index, name?,
+    // colour? "#rrggbb", muted?, solo? } }, absent = default), written through
+    // the Edit's UndoManager: each setter is one undo step (or joins the
+    // caller's, see ScopedExternalTransaction) and survives save/reload.
+    // Mute and solo are audible: every clip of every placement on a lane
+    // whose effective mute is on (muted || (some lane soloed && not this
+    // one)) is muted (te::Clip mute, undoable), re-applied whenever a
+    // placement is created, moved or regenerated. False for a lane outside
+    // 0..kMaxPlaylistLane, no project or a render in progress.
+    static QString defaultPlaylistLaneName(int lane);
+    PlaylistLaneInfo playlistLane(int lane) const;
+    QVector<PlaylistLaneInfo> playlistLanes(int count) const;  // lanes 0..count-1
+    // 1 + the highest lane used by a placement or holding settings (0 = none).
+    int usedPlaylistLaneCount() const;
+    bool anyPlaylistLaneSoloed() const;
+    bool setPlaylistLaneName(int lane, const QString& name);   // empty = the default name
+    bool setPlaylistLaneColour(int lane, const QColor& colour); // invalid = the default colour
+    bool setPlaylistLaneMuted(int lane, bool muted);
+    bool setPlaylistLaneSolo(int lane, bool solo);
+    bool resetPlaylistLane(int lane);                           // name and colour back to default
+    // Inserts an empty lane at `lane`: the lanes from there on (placements and
+    // settings) move down one. False when the last lane is in use.
+    bool insertPlaylistLane(int lane);
+    // Deletes a lane with its placements (FL deletes the track's blocks);
+    // the lanes after it move up one. One undo step.
+    bool removePlaylistLane(int lane);
+    // Moves a lane (placements and settings) to `toLane`, the lanes between
+    // shifting by one (adjacent lanes swap). One undo step.
+    bool movePlaylistLane(int lane, int toLane);
 
     // ── Current pattern / mode (UI state; not saved with the project) ───────
     int currentPattern() const { return currentPattern_; } // 0 when there are none
@@ -202,6 +284,7 @@ signals:
     void patternsChanged();               // list, names, colours or lengths changed
     void patternChanged(int patternId);   // steps of one pattern changed
     void placementsChanged();
+    void playlistLanesChanged();          // a lane's name, colour, mute or solo changed (also by undo)
     void currentPatternChanged(int patternId);
     void modeChanged(PatternManager::Mode mode);
 

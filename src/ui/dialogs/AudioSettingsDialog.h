@@ -14,6 +14,7 @@ class AudioSettingsDialog : public QDialog {
 
 public:
     explicit AudioSettingsDialog(AudioEngine& engine, QWidget* parent = nullptr);
+    ~AudioSettingsDialog() override;
 
 private:
     void populateDeviceTypes();
@@ -23,6 +24,7 @@ private:
     void applyOutputDevice();
     void applySettings();
     void updateDriverNote();
+    void adoptChosenDevice();
 
     AudioEngine& engine_;
 
@@ -33,6 +35,7 @@ private:
     QLabel*    driverNote_       = nullptr;
     QComboBox* monitorCombo_     = nullptr;
     QSpinBox*  recordOffsetSpin_ = nullptr;
+    bool deviceChosen_ = false;   // the user picked a type or output here
 };
 
 } // namespace OpenDaw

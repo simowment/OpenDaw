@@ -18,6 +18,8 @@ public:
     void setBpm(double bpm) { bpm_ = bpm; update(); }
     void setTimeSig(int num, int den) { timeSigNum_ = num; timeSigDen_ = den; update(); }
     void setPlayheadBeat(double beat) { playheadBeat_ = beat; update(); }
+    double playheadBeat() const { return playheadBeat_; }
+    double scrollX() const { return scrollX_; }
 
     void setLoopRegion(double inBeat, double outBeat);
     void setLoopEnabled(bool enabled);

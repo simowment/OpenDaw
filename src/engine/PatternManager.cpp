@@ -16,6 +16,7 @@
 #include <QTimer>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -39,8 +40,14 @@ namespace {
 //               OpenDaw_patternNotes (signature of the notes PatternManager last
 //               wrote; a clip whose notes no longer match was edited by hand),
 //               OpenDaw_patternTrack (the channel the clip was made for; a clip
-//               found on another track was moved there and is untagged)
+//               found on another track was moved there and is untagged),
+//               OpenDaw_playlistLane (the placement's playlist lane, the same
+//               on every clip of it; absent = the pattern's index)
 // Track state:  OpenDaw_rootNote, OpenDaw_sample (absolute path of a sample channel's sound)
+// Edit state:   OpenDaw_PLAYLIST_LANES
+//                 LANE { index, name?, colour? ("#rrggbb"), muted?, solo? }
+//               (playlist lane settings; a property absent = its default, a
+//               lane without a LANE node is all defaults)
 const juce::Identifier kPatternsId("OpenDaw_PATTERNS");
 const juce::Identifier kPatternNode("PATTERN");
 const juce::Identifier kChannelNode("CHANNEL");
@@ -58,6 +65,12 @@ const juce::Identifier kClipPlacementIdProp("OpenDaw_placementId");
 const juce::Identifier kClipPlacementStartProp("OpenDaw_placementStart");
 const juce::Identifier kClipNotesSigProp("OpenDaw_patternNotes");
 const juce::Identifier kClipTrackProp("OpenDaw_patternTrack");
+const juce::Identifier kClipLaneProp("OpenDaw_playlistLane");
+// Set on a placement clip whose te::IDs::mute its lane set (lane muted, or
+// another lane soloed). Only such a mute is lifted again when the lane is
+// unmuted or the clip stops being a pattern clip; any other clip mute (a
+// frozen track's) is left alone.
+const juce::Identifier kClipLaneMutedProp("OpenDaw_laneMuted");
 const juce::Identifier kNoteNode("NOTE");
 const juce::Identifier kNoteStartProp("start");
 const juce::Identifier kNoteLengthProp("length");
@@ -65,6 +78,14 @@ const juce::Identifier kNoteNoteProp("note");
 const juce::Identifier kNoteVelocityProp("velocity");
 const juce::Identifier kRootNoteProp("OpenDaw_rootNote");
 const juce::Identifier kSampleProp("OpenDaw_sample");
+const juce::Identifier kSampleChopProp("OpenDaw_sampleChop");
+const juce::Identifier kLanesId("OpenDaw_PLAYLIST_LANES");
+const juce::Identifier kLaneNode("LANE");
+const juce::Identifier kLaneIndexProp("index");
+const juce::Identifier kLaneNameProp("name");
+const juce::Identifier kLaneColourProp("colour");
+const juce::Identifier kLaneMutedProp("muted");
+const juce::Identifier kLaneSoloProp("solo");
 
 constexpr int kDefaultRootNote = 60;
 constexpr int kDefaultVelocity = 100;
@@ -307,7 +328,23 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
     juce::ValueTree watchedState;      // the attached Edit's state
     std::set<uint64_t> pendingWriteBack; // clips whose notes changed
     bool clipCheckPending = false;     // a tagged clip arrived somewhere
+    std::set<uint64_t> arrivedClips;   // tagged clips that arrived (paste, move, undo)
     bool clipCheckScheduled = false;
+
+    // Playlist lane settings (OpenDaw_PLAYLIST_LANES): changes made by
+    // someone else (undo/redo) are announced from the event loop.
+    struct LaneWatcher : juce::ValueTree::Listener {
+        Impl& impl;
+        explicit LaneWatcher(Impl& i) : impl(i) {}
+        void valueTreePropertyChanged(juce::ValueTree&, const juce::Identifier&) override { impl.onLanesChanged(); }
+        void valueTreeChildAdded(juce::ValueTree&, juce::ValueTree&) override { impl.onLanesChanged(); }
+        void valueTreeChildRemoved(juce::ValueTree&, juce::ValueTree&, int) override { impl.onLanesChanged(); }
+        void valueTreeChildOrderChanged(juce::ValueTree&, int, int) override { impl.onLanesChanged(); }
+        void valueTreeParentChanged(juce::ValueTree&) override {}
+    };
+    LaneWatcher laneWatcher { *this };
+    juce::ValueTree lanesTree;         // the OpenDaw_PLAYLIST_LANES node we listen to
+    bool lanesSignalScheduled = false;
 
     Impl(PatternManager& o, EditManager& e) : owner(o), em(e) {}
     ~Impl() override { detach(); }
@@ -369,6 +406,8 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
             tree.addListener(this);
             watchedState = e->state;
             watchedState.addListener(&clipWatcher);
+            lanesTree = lanesRoot(true);
+            lanesTree.addListener(&laneWatcher);
         }
         auto list = owner.patterns();
         const int first = list.isEmpty() ? 0 : list.first().id;
@@ -378,6 +417,7 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
         placementSignature = computeSignature();
         emit owner.patternsChanged();
         emit owner.placementsChanged();
+        emit owner.playlistLanesChanged();
         emit owner.currentPatternChanged(owner.currentPattern_);
     }
 
@@ -385,10 +425,13 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
     {
         if (tree.isValid()) tree.removeListener(this);
         tree = {};
+        if (lanesTree.isValid()) lanesTree.removeListener(&laneWatcher);
+        lanesTree = {};
         if (watchedState.isValid()) watchedState.removeListener(&clipWatcher);
         watchedState = {};
         pendingWriteBack.clear();
         clipCheckPending = false;
+        arrivedClips.clear();
         attachedEdit = nullptr;
         pendingEdit = false;
         pendingClips.clear();
@@ -534,6 +577,230 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
         return groups;
     }
 
+    // ── Playlist lanes ──────────────────────────────────────────────────────
+    // The index of a pattern among the PATTERN nodes (patterns() order).
+    int patternIndex(int patternId) const
+    {
+        auto r = root(false);
+        if (!r.isValid() || patternId <= 0) return -1;
+        int i = 0;
+        for (auto child : r) {
+            if (!child.hasType(kPatternNode) || int(child.getProperty(kIdProp, 0)) <= 0) continue;
+            if (int(child.getProperty(kIdProp, 0)) == patternId) return i;
+            ++i;
+        }
+        return -1;
+    }
+
+    int defaultLaneFor(int patternId) const
+    {
+        return std::clamp(std::max(0, patternIndex(patternId)), 0, PatternManager::kMaxPlaylistLane);
+    }
+
+    // A placement's lane: the first lane stored on one of its clips, else
+    // the pattern's default lane (older projects).
+    int laneOfClips(const std::vector<TaggedClip>& clips, int patternId) const
+    {
+        for (auto& c : clips) {
+            const auto v = c.clip->state.getProperty(kClipLaneProp);
+            if (!v.isVoid()) return std::clamp(int(v), 0, PatternManager::kMaxPlaylistLane);
+        }
+        return defaultLaneFor(patternId);
+    }
+
+    // Writes the lane every placement is on now onto its clips that have none
+    // (older projects: the lane follows the pattern's index). Called, in the
+    // current transaction, before the pattern order changes (clone inserts,
+    // delete removes) so those placements stay on the lane they are shown on.
+    void materializeLanes()
+    {
+        auto* u = um();
+        for (auto& [pid, clips] : groupByPlacement(scanTagged(), 0)) {
+            if (clips.empty()) continue;
+            const int lane = laneOfClips(clips, clips.front().patternId);
+            for (auto& c : clips)
+                if (!c.clip->state.hasProperty(kClipLaneProp))
+                    c.clip->state.setProperty(kClipLaneProp, lane, u);
+        }
+    }
+
+    int laneOfPlacement(int placementId, int patternId) const
+    {
+        std::vector<TaggedClip> clips;
+        for (auto& c : scanTagged())
+            if (c.placementId == placementId) clips.push_back(c);
+        return laneOfClips(clips, patternId);
+    }
+
+    // ── Playlist lane settings ──────────────────────────────────────────────
+    juce::ValueTree lanesRoot(bool create) const
+    {
+        auto* e = edit();
+        if (!e) return {};
+        auto t = e->state.getChildWithName(kLanesId);
+        if (!t.isValid() && create) {
+            // Created without undo so undo never removes the node we listen to.
+            t = juce::ValueTree(kLanesId);
+            e->state.appendChild(t, nullptr);
+        }
+        return t;
+    }
+
+    juce::ValueTree laneNode(int lane) const
+    {
+        auto r = lanesRoot(false);
+        if (!r.isValid() || lane < 0) return {};
+        for (auto child : r)
+            if (child.hasType(kLaneNode) && int(child.getProperty(kLaneIndexProp, -1)) == lane)
+                return child;
+        return {};
+    }
+
+    bool anySolo() const
+    {
+        auto r = lanesRoot(false);
+        if (!r.isValid()) return false;
+        for (auto child : r)
+            if (child.hasType(kLaneNode) && bool(child.getProperty(kLaneSoloProp, false))) return true;
+        return false;
+    }
+
+    PlaylistLaneInfo readLane(int lane) const
+    {
+        PlaylistLaneInfo info;
+        info.lane = lane;
+        info.name = PatternManager::defaultPlaylistLaneName(lane);
+        if (auto n = laneNode(lane); n.isValid()) {
+            const auto name = toQ(n.getProperty(kLaneNameProp, juce::String()).toString()).trimmed();
+            if (!name.isEmpty()) { info.name = name; info.customName = true; }
+            const QColor c(toQ(n.getProperty(kLaneColourProp, juce::String()).toString()));
+            if (c.isValid()) info.colour = c;
+            info.muted = bool(n.getProperty(kLaneMutedProp, false));
+            info.solo = bool(n.getProperty(kLaneSoloProp, false));
+        }
+        info.effectivelyMuted = info.muted || (!info.solo && anySolo());
+        return info;
+    }
+
+    bool laneEffectivelyMuted(int lane) const
+    {
+        auto n = laneNode(lane);
+        const bool muted = n.isValid() && bool(n.getProperty(kLaneMutedProp, false));
+        const bool solo = n.isValid() && bool(n.getProperty(kLaneSoloProp, false));
+        return muted || (!solo && anySolo());
+    }
+
+    int maxLaneWithSettings() const
+    {
+        int maxLane = -1;
+        auto r = lanesRoot(false);
+        if (r.isValid())
+            for (auto child : r)
+                if (child.hasType(kLaneNode)) maxLane = std::max(maxLane, int(child.getProperty(kLaneIndexProp, -1)));
+        return maxLane;
+    }
+
+    bool onFrozenTrack(const te::MidiClip& mc) const
+    {
+        auto* t = dynamic_cast<te::AudioTrack*>(mc.getClipTrack());
+        return t != nullptr && em.isTrackFrozen(t);
+    }
+
+    // A clip's mute as its lane wants it (undoable). True when it changed.
+    // The lane only lifts a mute it set itself (kClipLaneMutedProp); a clip
+    // muted for another reason that its lane now also mutes is adopted. Clips
+    // on a frozen track are left to the freeze (all muted) and get their
+    // lane's mute again when the track is unfrozen (reapplyLaneMutes).
+    bool applyLaneMute(te::MidiClip& mc, int lane, juce::UndoManager* u)
+    {
+        if (onFrozenTrack(mc)) return false;
+        const bool want = laneEffectivelyMuted(lane);
+        const bool muted = bool(mc.state.getProperty(te::IDs::mute, false));
+        const bool byLane = bool(mc.state.getProperty(kClipLaneMutedProp, false));
+        if (want) {
+            if (muted && byLane) return false;
+            if (!muted) mc.state.setProperty(te::IDs::mute, true, u);
+            if (!byLane) mc.state.setProperty(kClipLaneMutedProp, true, u);
+        } else {
+            if (!mc.state.hasProperty(kClipLaneMutedProp)) return false;
+            if (byLane && muted) mc.state.setProperty(te::IDs::mute, false, u);
+            mc.state.removeProperty(kClipLaneMutedProp, u);
+        }
+        noteClipModified(&mc);
+        return true;
+    }
+
+    // Every placement clip (on `onlyTrack`, if given) muted as its lane wants
+    // it, in the current transaction. True when a clip changed.
+    bool applyLaneMutes(const te::AudioTrack* onlyTrack = nullptr)
+    {
+        auto* u = um();
+        bool changed = false;
+        for (auto& [pid, clips] : groupByPlacement(scanTagged(), 0)) {
+            if (clips.empty()) continue;
+            const int lane = laneOfClips(clips, clips.front().patternId);
+            for (auto& c : clips)
+                if (!onlyTrack || c.track == onlyTrack)
+                    changed |= applyLaneMute(*c.clip, lane, u);
+        }
+        return changed;
+    }
+
+    // Renumbers every lane through `map` (placements and settings), in the
+    // current transaction; the placements on `deleteLane` (>= 0) and its
+    // settings are removed instead. Returns what happened to the clips.
+    struct LaneRemapResult { bool moved = false; bool removedClips = false; };
+    LaneRemapResult remapLanes(const std::function<int(int)>& map, int deleteLane)
+    {
+        LaneRemapResult res;
+        auto* u = um();
+        materializeLanes();
+        for (auto& [pid, clips] : groupByPlacement(scanTagged(), 0)) {
+            if (clips.empty()) continue;
+            const int lane = laneOfClips(clips, clips.front().patternId);
+            if (lane == deleteLane) {
+                for (auto& c : clips) {
+                    pendingClips.erase(c.clip->itemID.getRawID());
+                    c.clip->removeFromParent();
+                }
+                lastStart.erase(pid);
+                res.removedClips = true;
+                continue;
+            }
+            const int to = std::clamp(map(lane), 0, PatternManager::kMaxPlaylistLane);
+            if (to == lane) continue;
+            for (auto& c : clips) {
+                c.clip->state.setProperty(kClipLaneProp, to, u);
+                noteClipModified(c.clip);
+            }
+            res.moved = true;
+        }
+        auto r = lanesRoot(true);
+        for (int i = r.getNumChildren(); --i >= 0;) {
+            auto child = r.getChild(i);
+            if (!child.hasType(kLaneNode)) continue;
+            const int idx = int(child.getProperty(kLaneIndexProp, -1));
+            if (idx == deleteLane) { r.removeChild(i, u); continue; }
+            const int to = std::clamp(map(idx), 0, PatternManager::kMaxPlaylistLane);
+            if (to != idx) child.setProperty(kLaneIndexProp, to, u);
+        }
+        applyLaneMutes();
+        pendingEdit = true;
+        return res;
+    }
+
+    void onLanesChanged()
+    {
+        if (suppressListener > 0 || lanesSignalScheduled) return;
+        lanesSignalScheduled = true;
+        QPointer<PatternManager> guard(&owner);
+        QTimer::singleShot(0, &owner, [this, guard] {
+            if (!guard) return;
+            lanesSignalScheduled = false;
+            emit owner.playlistLanesChanged();
+        });
+    }
+
     // The placement start last written is stored on every clip of the
     // placement, so a placement whose clips were dragged apart resolves to the
     // same start after a reload as before it.
@@ -634,7 +901,9 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
         for (auto& [pid, clips] : groups) {
             sig += QString::number(pid) + QLatin1Char('/') + QString::number(clips.front().patternId)
                  + QLatin1Char('@') + QString::number(derivedStart(pid, clips), 'f', 4)
-                 + QLatin1Char('#') + QString::number(int(clips.size())) + QLatin1Char(';');
+                 + QLatin1Char('#') + QString::number(int(clips.size()))
+                 + QLatin1Char('^') + QString::number(laneOfClips(clips, clips.front().patternId))
+                 + QLatin1Char(';');
         }
         return sig;
     }
@@ -672,21 +941,33 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
         return signatureOf(desiredFor(p, track.itemID.getRawID())) != sig;
     }
 
-    // Turns a pattern clip into an ordinary MIDI clip (undoable).
+    // Turns a pattern clip into an ordinary MIDI clip (undoable). A mute its
+    // lane set goes with the tags: ordinary clips have no lane, and no
+    // control could unmute them.
     void untag(te::MidiClip& mc, juce::UndoManager* u)
     {
+        if (mc.state.hasProperty(kClipLaneMutedProp)) {
+            if (bool(mc.state.getProperty(kClipLaneMutedProp, false))
+                && bool(mc.state.getProperty(te::IDs::mute, false)))
+                mc.state.setProperty(te::IDs::mute, false, u);
+            mc.state.removeProperty(kClipLaneMutedProp, u);
+        }
         mc.state.removeProperty(kClipPatternIdProp, u);
         mc.state.removeProperty(kClipPlacementIdProp, u);
         mc.state.removeProperty(kClipPlacementStartProp, u);
         mc.state.removeProperty(kClipNotesSigProp, u);
         mc.state.removeProperty(kClipTrackProp, u);
+        mc.state.removeProperty(kClipLaneProp, u);
         noteClipModified(&mc);
     }
 
     // Writes the tags and bookkeeping of a placement clip.
     void tagClip(te::MidiClip& mc, int patternId, int placementId, double start, te::AudioTrack& track,
-                 juce::UndoManager* u)
+                 int lane, juce::UndoManager* u)
     {
+        lane = std::clamp(lane, 0, PatternManager::kMaxPlaylistLane);
+        if (!mc.state.hasProperty(kClipLaneProp) || int(mc.state.getProperty(kClipLaneProp)) != lane)
+            mc.state.setProperty(kClipLaneProp, lane, u);
         if (int(mc.state.getProperty(kClipPatternIdProp, 0)) != patternId)
             mc.state.setProperty(kClipPatternIdProp, patternId, u);
         if (int(mc.state.getProperty(kClipPlacementIdProp, 0)) != placementId)
@@ -704,13 +985,18 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
         const auto sig = notesSignature(mc);
         if (!mc.state.hasProperty(kClipNotesSigProp) || mc.state.getProperty(kClipNotesSigProp).toString() != sig)
             mc.state.setProperty(kClipNotesSigProp, sig, u);
+        // A muted (or not soloed) lane keeps its clips muted, whatever made them.
+        applyLaneMute(mc, lane, u);
     }
 
     // Rebuilds one placement's clips. `forcedStart` is used for new placements.
     // `skip` (the clip whose hand edit was just written back) is left exactly
     // as it is, so the write-back never fights the editor showing it.
+    // `forcedLane` puts the placement on that lane; otherwise it keeps its own
+    // (laneOfClips: the stored one, or the pattern's default lane).
     RegenResult regenerateGroup(const Pattern& p, int placementId, const std::vector<TaggedClip>& clips,
-                                std::optional<double> forcedStart, te::MidiClip* skip = nullptr)
+                                std::optional<double> forcedStart, te::MidiClip* skip = nullptr,
+                                std::optional<int> forcedLane = std::nullopt)
     {
         RegenResult res;
         auto* e = edit();
@@ -718,6 +1004,8 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
         if (!e) return res;
 
         const double start = std::max(0.0, forcedStart ? *forcedStart : derivedStart(placementId, clips));
+        const int lane = forcedLane ? std::clamp(*forcedLane, 0, PatternManager::kMaxPlaylistLane)
+                                    : laneOfClips(clips, p.id);
         const double len = p.lengthBeats();
         const auto clipName = toJ(p.name);
         const auto colour = juce::Colour::fromRGB(static_cast<juce::uint8>(p.colour.red()),
@@ -836,7 +1124,7 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
                 noteClipModified(mc);
             }
 
-            tagClip(*mc, p.id, placementId, start, *tg.track, u);
+            tagClip(*mc, p.id, placementId, start, *tg.track, lane, u);
         }
 
         // Clips on channels the pattern no longer uses
@@ -1026,14 +1314,32 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
             QTimer::singleShot(100, &owner, [this, guard] { if (guard) scheduleClipCheck(); });
             return;
         }
+        auto arrived = std::move(arrivedClips);
+        arrivedClips.clear();
         RegenResult total;
         std::set<int> changed;
+        bool mutesChanged = false;
         {
             WriteScope ws(*this);
             if (untagMovedClips()) total.structural = true;
             writeBackHandEdits(preferred, total, changed);
+            // Pasted copies of pattern clips carry the mute of the lane they
+            // were copied from: they get their lane's mute now, in the
+            // transaction that brought them (the paste). Clips restored by
+            // undo already match their lane, so nothing is written then.
+            if (!arrived.empty())
+                for (auto& [pid, clips] : groupByPlacement(scanTagged(), 0)) {
+                    if (clips.empty()) continue;
+                    const int lane = laneOfClips(clips, clips.front().patternId);
+                    for (auto& c : clips)
+                        if (arrived.count(c.clip->itemID.getRawID()))
+                            mutesChanged |= applyLaneMute(*c.clip, lane, um());
+                }
         }
-        if (!total.structural && !total.removedClips && changed.empty()) return;
+        if (!total.structural && !total.removedClips && changed.empty()) {
+            if (mutesChanged) scheduleFlush();
+            return;
+        }
         for (int id : changed) emit owner.patternChanged(id);
         pendingEdit = true;
         finish(total);
@@ -1048,6 +1354,17 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
             if (!guard) return;
             clipCheckScheduled = false;
             processClipChanges();
+            // Tagged clips came or went (undo/redo straight on the Edit's
+            // UndoManager, paste) without an editChanged: placements may
+            // differ from what was announced.
+            if (edit() && edit() == attachedEdit && tree.isValid() && !em.isRenderInProgress()) {
+                normalizePlacements();
+                const auto sig = computeSignature();
+                if (sig != placementSignature) {
+                    placementSignature = sig;
+                    emit owner.placementsChanged();
+                }
+            }
         });
     }
 
@@ -1071,6 +1388,7 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
     {
         if (suppressListener > 0 || !clipState.hasProperty(kClipPlacementIdProp)) return;
         clipCheckPending = true;
+        arrivedClips.insert(te::EditItemID::fromID(clipState).getRawID());
         scheduleClipCheck();
     }
 
@@ -1227,6 +1545,20 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
         ~WriteScope() { --impl.suppressListener; }
     };
 
+    // After a track was unfrozen: its pattern clips muted as their lanes
+    // want (unfreeze unmuted every clip the freeze had muted). Joins the
+    // current transaction, i.e. the unfreeze.
+    void reapplyLaneMutes(te::AudioTrack& track)
+    {
+        if (!edit() || edit() != attachedEdit || !tree.isValid() || em.isRenderInProgress()) return;
+        bool changed = false;
+        {
+            WriteScope ws(*this);
+            changed = applyLaneMutes(&track);
+        }
+        if (changed) scheduleFlush();
+    }
+
     // Removes channel rows whose track was deleted.
     void dropDeadChannels(juce::ValueTree pnode)
     {
@@ -1271,7 +1603,7 @@ struct PatternManager::Impl : public juce::ValueTree::Listener {
         mc->setColour(juce::Colour::fromRGB(static_cast<juce::uint8>(p.colour.red()),
                                             static_cast<juce::uint8>(p.colour.green()),
                                             static_cast<juce::uint8>(p.colour.blue())));
-        tagClip(*mc, p.id, placementId, start, track, um());
+        tagClip(*mc, p.id, placementId, start, track, laneOfPlacement(placementId, p.id), um());
         lastStart[placementId] = start;
         noteClipModified(mc);
         pendingEdit = true;
@@ -1299,6 +1631,11 @@ PatternManager::PatternManager(EditManager& editMgr, QObject* parent)
         impl_->detach();
     });
     connect(&editMgr_, &EditManager::editChanged, this, [this] { impl_->onEditChanged(); });
+    // Unfreezing unmutes every clip the freeze muted: pattern clips on a
+    // muted (or not soloed) lane are muted again, in the same undo step.
+    connect(&editMgr_, &EditManager::trackFreezeStateChanged, this, [this](te::AudioTrack* t) {
+        if (t && !editMgr_.isTrackFrozen(t)) impl_->reapplyLaneMutes(*t);
+    });
     connect(&editMgr_, &EditManager::tracksChanged, this, [this] {
         if (editMgr_.edit() != impl_->attachedEdit || !impl_->tree.isValid()) { impl_->attach(); return; }
         // Channels may have been added, removed or reordered.
@@ -1438,6 +1775,38 @@ bool configureSamplerSound(te::SamplerPlugin& sp, const juce::File& file, const 
 
 } // namespace
 
+namespace {
+te::SamplerPlugin* samplerOn(te::AudioTrack* t)
+{
+    if (!t) return nullptr;
+    for (auto* p : t->pluginList)
+        if (auto* sp = dynamic_cast<te::SamplerPlugin*>(p)) return sp;
+    return nullptr;
+}
+} // namespace
+
+bool PatternManager::setChannelPlayback(te::EditItemID trackId, SamplePlayback mode)
+{
+    if (!impl_->canEdit()) return false;
+    auto* t = editMgr_.findAudioTrack(trackId);
+    auto* sp = samplerOn(t);
+    if (!sp || sp->getNumSounds() == 0) return false;
+    const bool chop = mode == SamplePlayback::Chop;
+    impl_->beginTransaction(chop ? "Chop Sample" : "One-Shot Sample");
+    t->state.setProperty(kSampleChopProp, chop, impl_->um());
+    sp->setSoundOpenEnded(0, !chop);
+    loadSamplerSoundsNow(*sp);
+    editMgr_.notifyEdited();
+    return true;
+}
+
+PatternManager::SamplePlayback PatternManager::channelPlayback(te::EditItemID trackId) const
+{
+    auto* t = editMgr_.findAudioTrack(trackId);
+    return (t && bool(t->state.getProperty(kSampleChopProp, false))) ? SamplePlayback::Chop
+                                                                     : SamplePlayback::OneShot;
+}
+
 bool PatternManager::isAudioSampleFile(const juce::File& f)
 {
     if (!f.existsAsFile() || !SampleLibrary::hasSampleExtension(toQ(f.getFileName())))
@@ -1567,6 +1936,11 @@ bool PatternManager::setChannelSample(te::EditItemID trackId, const juce::File& 
                 && track->getName() == juce::File(toJ(QDir::toNativeSeparators(oldPath))).getFileNameWithoutExtension())
                 track->setName(sample.getFileNameWithoutExtension());
             track->state.setProperty(kSampleProp, sample.getFullPathName(), um);
+            // A swapped sample keeps the channel's playback mode (chop / one-shot).
+            if (bool(track->state.getProperty(kSampleChopProp, false))) {
+                sp->setSoundOpenEnded(0, false);
+                loadSamplerSoundsNow(*sp);
+            }
             editMgr_.markAsMidiTrack(track);
         }
         editMgr_.endUndoGroup();
@@ -1991,6 +2365,9 @@ int PatternManager::clonePattern(int patternId)
     copy.setProperty(kNameProp, src.getProperty(kNameProp).toString() + " (copy)", nullptr);
     const auto pal = palette();
     copy.setProperty(kColourProp, (juce::int64) pal[(id - 1) % pal.size()].rgba(), nullptr);
+    // The clone shifts the index of the patterns after it: placements that
+    // follow their pattern's index keep the lane they are on.
+    impl_->materializeLanes();
     auto r = impl_->root(true);
     r.addChild(copy, r.indexOf(src) + 1, impl_->um());
     impl_->dropDeadChannels(copy);
@@ -2008,6 +2385,9 @@ bool PatternManager::removePattern(int patternId)
     if (!node.isValid()) return false;
     Impl::WriteScope ws(*impl_);
     impl_->beginTransaction("Delete Pattern");
+    // The patterns after this one move up an index: their placements keep
+    // the lane they are on.
+    impl_->materializeLanes();
 
     Impl::RegenResult res;
     for (auto& c : impl_->scanTagged()) {
@@ -2310,9 +2690,10 @@ int PatternManager::patternOfClip(const te::Clip* clip) const
 
 // ── Placements ──────────────────────────────────────────────────────────────
 
-int PatternManager::placePattern(int patternId, double startBeat)
+int PatternManager::placePattern(int patternId, double startBeat, int lane)
 {
     if (!impl_->canEdit() || !impl_->patternNode(patternId).isValid()) return 0;
+    if (!std::isfinite(startBeat)) return 0;
     impl_->processClipChanges();
     auto p = pattern(patternId);
     if (!p) return 0;
@@ -2321,7 +2702,8 @@ int PatternManager::placePattern(int patternId, double startBeat)
     impl_->beginTransaction("Place Pattern");
     impl_->normalizePlacements();
     const int placementId = impl_->allocatePlacementId();
-    auto r = impl_->regenerateGroup(*p, placementId, {}, std::max(0.0, startBeat));
+    auto r = impl_->regenerateGroup(*p, placementId, {}, std::max(0.0, startBeat), nullptr,
+                                    lane >= 0 ? std::optional<int>(lane) : std::nullopt);
     bool created = false;
     for (auto& c : impl_->scanTagged())
         if (c.placementId == placementId) { created = true; break; }
@@ -2363,6 +2745,7 @@ QVector<PatternPlacement> PatternManager::placements(int patternId) const
         pl.placementId = pid;
         pl.patternId = patId;
         pl.startBeat = impl_->derivedStart(pid, clips);
+        pl.lane = impl_->laneOfClips(clips, patId);
         for (auto& c : clips) pl.clipIds.push_back(c.clip->itemID);
         out.push_back(std::move(pl));
     }
@@ -2373,6 +2756,99 @@ QVector<PatternPlacement> PatternManager::placements(int patternId) const
     return out;
 }
 
+int PatternManager::placementLane(int placementId) const
+{
+    if (placementId <= 0) return -1;
+    std::vector<Impl::TaggedClip> clips;
+    for (auto& c : impl_->scanTagged())
+        if (c.placementId == placementId) clips.push_back(c);
+    if (clips.empty() || !impl_->patternNode(clips.front().patternId).isValid()) return -1;
+    return impl_->laneOfClips(clips, clips.front().patternId);
+}
+
+int PatternManager::defaultLane(int patternId) const
+{
+    if (!impl_->patternNode(patternId).isValid()) return -1;
+    return impl_->defaultLaneFor(patternId);
+}
+
+bool PatternManager::movePlacement(int placementId, double startBeat, int lane)
+{
+    if (!impl_->canEdit() || placementId <= 0 || !std::isfinite(startBeat)) return false;
+    impl_->processClipChanges();
+    impl_->normalizePlacements();
+    auto groups = impl_->groupByPlacement(impl_->scanTagged(), 0);
+    auto it = groups.find(placementId);
+    if (it == groups.end() || it->second.empty()) return false;
+    const auto& clips = it->second;
+    const int patternId = clips.front().patternId;
+    auto p = impl_->readPattern(patternId);
+    if (!p) return false;
+
+    const double start = std::max(0.0, startBeat);
+    const int currentLane = impl_->laneOfClips(clips, patternId);
+    const int newLane = lane < 0 ? currentLane : std::clamp(lane, 0, kMaxPlaylistLane);
+    bool inPlace = newLane == currentLane;
+    for (auto& c : clips) {
+        if (std::abs(c.start - start) > kBeatEps) inPlace = false;
+        if (!c.clip->state.hasProperty(kClipLaneProp)) inPlace = false;
+    }
+    if (inPlace) return true; // nothing to do
+
+    Impl::WriteScope ws(*impl_);
+    impl_->beginTransaction("Move Pattern Placement");
+    auto r = impl_->regenerateGroup(*p, placementId, clips, start, nullptr, newLane);
+    r.structural = true;
+    impl_->pendingEdit = true;
+    impl_->finish(r);
+    return true;
+}
+
+int PatternManager::duplicatePlacement(int placementId, double startBeat, int lane)
+{
+    if (!impl_->canEdit() || placementId <= 0) return 0;
+    int patternId = 0;
+    for (auto& c : impl_->scanTagged())
+        if (c.placementId == placementId) { patternId = c.patternId; break; }
+    if (patternId <= 0 || !impl_->patternNode(patternId).isValid()) return 0;
+    if (lane < 0) lane = placementLane(placementId);
+    return placePattern(patternId, startBeat, lane);
+}
+
+int PatternManager::makePlacementUnique(int placementId)
+{
+    if (!impl_->canEdit() || placementId <= 0) return 0;
+    impl_->processClipChanges();
+    std::vector<te::MidiClip*> clips;
+    int patternId = 0;
+    for (auto& c : impl_->scanTagged())
+        if (c.placementId == placementId) {
+            clips.push_back(c.clip);
+            patternId = c.patternId;
+        }
+    if (clips.empty() || !impl_->patternNode(patternId).isValid()) return 0;
+
+    Impl::WriteScope ws(*impl_);
+    impl_->beginTransaction("Make Pattern Unique");
+    int newId = 0;
+    {
+        // The clone joins this undo transaction.
+        ScopedExternalTransaction joined(*this);
+        newId = clonePattern(patternId);
+    }
+    if (newId <= 0) return 0;
+    for (auto* mc : clips)
+        mc->state.setProperty(kClipPatternIdProp, newId, impl_->um());
+    // Name and colour of the new pattern on its clips.
+    auto r = impl_->regenerate(newId);
+    r.structural = true;
+    emit patternsChanged();
+    emit patternChanged(newId);
+    impl_->pendingEdit = true;
+    impl_->finish(r);
+    return newId;
+}
+
 void PatternManager::regeneratePlacements(int patternId)
 {
     if (!impl_->canEdit() || !impl_->patternNode(patternId).isValid()) return;
@@ -2380,6 +2856,198 @@ void PatternManager::regeneratePlacements(int patternId)
     Impl::WriteScope ws(*impl_);
     auto r = impl_->regenerate(patternId);
     impl_->finish(r);
+}
+
+// ── Playlist lane settings ──────────────────────────────────────────────────
+
+QString PatternManager::defaultPlaylistLaneName(int lane)
+{
+    return QStringLiteral("Playlist %1").arg(lane + 1);
+}
+
+PlaylistLaneInfo PatternManager::playlistLane(int lane) const
+{
+    return impl_->readLane(std::max(0, lane));
+}
+
+QVector<PlaylistLaneInfo> PatternManager::playlistLanes(int count) const
+{
+    QVector<PlaylistLaneInfo> out;
+    count = std::clamp(count, 0, kMaxPlaylistLane + 1);
+    out.reserve(count);
+    for (int i = 0; i < count; ++i) out.push_back(impl_->readLane(i));
+    return out;
+}
+
+int PatternManager::usedPlaylistLaneCount() const
+{
+    int maxLane = impl_->maxLaneWithSettings();
+    for (const auto& pl : placements(0)) maxLane = std::max(maxLane, pl.lane);
+    return maxLane + 1;
+}
+
+bool PatternManager::anyPlaylistLaneSoloed() const
+{
+    return impl_->anySolo();
+}
+
+namespace {
+
+// One lane-setting write: `apply` changes the LANE node (created on demand,
+// removed again when nothing but its index is left), then every placement
+// clip is muted as its lane now wants. One undo step named `what`.
+// `changes` says whether apply would change anything (nothing is written
+// otherwise, not even an undo step).
+template <typename Impl, typename Changes, typename Apply>
+bool writeLaneSetting(Impl& impl, PatternManager& owner, int lane, const char* what, bool affectsMute,
+                      Changes changes, Apply apply)
+{
+    if (!impl.canEdit() || lane < 0 || lane > PatternManager::kMaxPlaylistLane) return false;
+    impl.attach();
+    auto existing = impl.laneNode(lane);
+    if (!changes(existing)) return true;
+    typename Impl::WriteScope ws(impl);
+    impl.beginTransaction(what);
+    auto* u = impl.um();
+    auto node = existing;
+    if (!node.isValid()) {
+        node = juce::ValueTree(kLaneNode);
+        node.setProperty(kLaneIndexProp, lane, nullptr);
+        impl.lanesRoot(true).appendChild(node, u);
+    }
+    apply(node, u);
+    if (node.getNumProperties() <= 1 && node.getNumChildren() == 0)
+        impl.lanesRoot(true).removeChild(node, u);
+    // Only mute and solo change what the clips should be; a rename or a
+    // colour never touches them.
+    if (affectsMute) impl.applyLaneMutes();
+    impl.scheduleFlush();
+    emit owner.playlistLanesChanged();
+    return true;
+}
+
+} // namespace
+
+bool PatternManager::setPlaylistLaneName(int lane, const QString& name)
+{
+    QString trimmed = name.trimmed();
+    if (trimmed == defaultPlaylistLaneName(lane)) trimmed.clear();
+    const auto value = toJ(trimmed);
+    return writeLaneSetting(*impl_, *this, lane, "Rename Playlist Track", false,
+        [&](const juce::ValueTree& n) {
+            const auto cur = n.isValid() ? n.getProperty(kLaneNameProp, juce::String()).toString() : juce::String();
+            return cur != value;
+        },
+        [&](juce::ValueTree& n, juce::UndoManager* u) {
+            if (trimmed.isEmpty()) n.removeProperty(kLaneNameProp, u);
+            else n.setProperty(kLaneNameProp, value, u);
+        });
+}
+
+bool PatternManager::setPlaylistLaneColour(int lane, const QColor& colour)
+{
+    const auto value = colour.isValid() ? toJ(colour.name(QColor::HexRgb)) : juce::String();
+    return writeLaneSetting(*impl_, *this, lane, "Playlist Track Colour", false,
+        [&](const juce::ValueTree& n) {
+            const auto cur = n.isValid() ? n.getProperty(kLaneColourProp, juce::String()).toString() : juce::String();
+            return cur != value;
+        },
+        [&](juce::ValueTree& n, juce::UndoManager* u) {
+            if (value.isEmpty()) n.removeProperty(kLaneColourProp, u);
+            else n.setProperty(kLaneColourProp, value, u);
+        });
+}
+
+bool PatternManager::setPlaylistLaneMuted(int lane, bool muted)
+{
+    return writeLaneSetting(*impl_, *this, lane, muted ? "Mute Playlist Track" : "Unmute Playlist Track", true,
+        [&](const juce::ValueTree& n) {
+            return (n.isValid() && bool(n.getProperty(kLaneMutedProp, false))) != muted;
+        },
+        [&](juce::ValueTree& n, juce::UndoManager* u) {
+            if (muted) n.setProperty(kLaneMutedProp, true, u);
+            else n.removeProperty(kLaneMutedProp, u);
+        });
+}
+
+bool PatternManager::setPlaylistLaneSolo(int lane, bool solo)
+{
+    return writeLaneSetting(*impl_, *this, lane, solo ? "Solo Playlist Track" : "Unsolo Playlist Track", true,
+        [&](const juce::ValueTree& n) {
+            return (n.isValid() && bool(n.getProperty(kLaneSoloProp, false))) != solo;
+        },
+        [&](juce::ValueTree& n, juce::UndoManager* u) {
+            if (solo) n.setProperty(kLaneSoloProp, true, u);
+            else n.removeProperty(kLaneSoloProp, u);
+        });
+}
+
+bool PatternManager::resetPlaylistLane(int lane)
+{
+    return writeLaneSetting(*impl_, *this, lane, "Reset Playlist Track", false,
+        [&](const juce::ValueTree& n) {
+            return n.isValid() && (n.hasProperty(kLaneNameProp) || n.hasProperty(kLaneColourProp));
+        },
+        [&](juce::ValueTree& n, juce::UndoManager* u) {
+            n.removeProperty(kLaneNameProp, u);
+            n.removeProperty(kLaneColourProp, u);
+        });
+}
+
+bool PatternManager::insertPlaylistLane(int lane)
+{
+    if (!impl_->canEdit() || lane < 0 || lane > kMaxPlaylistLane) return false;
+    impl_->processClipChanges();
+    impl_->attach();
+    if (usedPlaylistLaneCount() > kMaxPlaylistLane) return false;   // the last lane would fall off
+    if (lane >= usedPlaylistLaneCount()) return true;               // nothing below to move
+    Impl::WriteScope ws(*impl_);
+    impl_->beginTransaction("Insert Playlist Track");
+    auto res = impl_->remapLanes([lane](int l) { return l >= lane ? l + 1 : l; }, -1);
+    Impl::RegenResult r;
+    r.structural = res.moved;
+    impl_->finish(r);
+    emit playlistLanesChanged();
+    return true;
+}
+
+bool PatternManager::removePlaylistLane(int lane)
+{
+    if (!impl_->canEdit() || lane < 0 || lane > kMaxPlaylistLane) return false;
+    impl_->processClipChanges();
+    impl_->attach();
+    if (lane >= usedPlaylistLaneCount()) return true;   // an empty lane past the end: nothing there
+    Impl::WriteScope ws(*impl_);
+    impl_->beginTransaction("Delete Playlist Track");
+    auto res = impl_->remapLanes([lane](int l) { return l > lane ? l - 1 : l; }, lane);
+    Impl::RegenResult r;
+    r.structural = res.moved || res.removedClips;
+    r.removedClips = res.removedClips;
+    impl_->finish(r);
+    emit playlistLanesChanged();
+    return true;
+}
+
+bool PatternManager::movePlaylistLane(int lane, int toLane)
+{
+    if (!impl_->canEdit() || lane < 0 || lane > kMaxPlaylistLane || toLane < 0 || toLane > kMaxPlaylistLane)
+        return false;
+    if (lane == toLane) return true;
+    impl_->processClipChanges();
+    impl_->attach();
+    Impl::WriteScope ws(*impl_);
+    impl_->beginTransaction(toLane < lane ? "Move Playlist Track Up" : "Move Playlist Track Down");
+    auto res = impl_->remapLanes([lane, toLane](int l) {
+        if (l == lane) return toLane;
+        if (lane < toLane && l > lane && l <= toLane) return l - 1;
+        if (lane > toLane && l >= toLane && l < lane) return l + 1;
+        return l;
+    }, -1);
+    Impl::RegenResult r;
+    r.structural = res.moved;
+    impl_->finish(r);
+    emit playlistLanesChanged();
+    return true;
 }
 
 // ── Current pattern / mode ──────────────────────────────────────────────────

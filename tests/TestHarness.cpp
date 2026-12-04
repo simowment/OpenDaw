@@ -26,7 +26,163 @@ namespace OpenDaw::Test {
 
 namespace {
 TestHarness* g_instance = nullptr;
-}
+
+// Tracktion's settings (device setup, plugin list, ...) in the temporary
+// folder instead of the per-user Settings.xml the real app uses: a test run
+// must never rewrite the user's audio device choice or plugin list.
+class TempPropertyStorage : public te::PropertyStorage {
+public:
+    explicit TempPropertyStorage(const QString& dir)
+        : te::PropertyStorage("OpenDawTests"),
+          dir_(juce::String::fromUTF8(QDir::toNativeSeparators(dir).toUtf8().constData()))
+    {
+    }
+    juce::File getAppPrefsFolder() override
+    {
+        dir_.createDirectory();
+        return dir_;
+    }
+    juce::File getAppCacheFolder() override { return getAppPrefsFolder(); }
+
+private:
+    juce::File dir_;
+};
+
+// No system audio device types at all (so no real device is ever opened,
+// closed or reconfigured) and no device opened inside te::Engine's
+// constructor: the harness adds the virtual device below itself.
+struct TestEngineBehaviour : te::EngineBehaviour {
+    bool autoInitialiseDeviceManager() override { return false; }
+    bool addSystemAudioIODeviceTypes() override { return false; }
+};
+
+// A stereo output with no hardware behind it: a thread calls the audio
+// callback at the real-time block rate, so the transport advances (playback
+// tests) as with a sound card, on any machine.
+class VirtualAudioIODevice final : public juce::AudioIODevice, private juce::Thread {
+public:
+    static constexpr const char* kTypeName = "OpenDaw Virtual";
+    static constexpr const char* kDeviceName = "OpenDaw Test Output";
+
+    VirtualAudioIODevice()
+        : juce::AudioIODevice(kDeviceName, kTypeName), juce::Thread("OpenDaw virtual audio")
+    {
+    }
+    ~VirtualAudioIODevice() override { close(); }
+
+    juce::StringArray getOutputChannelNames() override { return {"Out 1", "Out 2"}; }
+    juce::StringArray getInputChannelNames() override { return {}; }
+    juce::Array<double> getAvailableSampleRates() override { return {44100.0, 48000.0}; }
+    juce::Array<int> getAvailableBufferSizes() override { return {256, 512}; }
+    int getDefaultBufferSize() override { return 512; }
+
+    juce::String open(const juce::BigInteger&, const juce::BigInteger& outputs, double sampleRate,
+                      int bufferSize) override
+    {
+        close();
+        sampleRate_ = sampleRate > 0.0 ? sampleRate : 48000.0;
+        bufferSize_ = bufferSize > 0 ? bufferSize : 512;
+        outputs_ = outputs;
+        if (outputs_.getHighestBit() >= 2)
+            outputs_.setRange(2, outputs_.getHighestBit() - 1, false);   // two channels at most
+        open_ = true;
+        return {};
+    }
+    void close() override
+    {
+        stop();
+        open_ = false;
+    }
+    bool isOpen() override { return open_; }
+
+    void start(juce::AudioIODeviceCallback* callback) override
+    {
+        if (!open_ || callback == nullptr) return;
+        stop();
+        callback->audioDeviceAboutToStart(this);
+        {
+            const juce::ScopedLock sl(lock_);
+            callback_ = callback;
+        }
+        playing_ = true;
+        startThread(juce::Thread::Priority::high);
+    }
+    void stop() override
+    {
+        if (!playing_) return;
+        playing_ = false;
+        stopThread(2000);
+        juce::AudioIODeviceCallback* old = nullptr;
+        {
+            const juce::ScopedLock sl(lock_);
+            std::swap(old, callback_);
+        }
+        if (old) old->audioDeviceStopped();
+    }
+    bool isPlaying() override { return playing_; }
+    juce::String getLastError() override { return {}; }
+    int getCurrentBufferSizeSamples() override { return bufferSize_; }
+    double getCurrentSampleRate() override { return sampleRate_; }
+    int getCurrentBitDepth() override { return 32; }
+    juce::BigInteger getActiveOutputChannels() const override { return outputs_; }
+    juce::BigInteger getActiveInputChannels() const override { return {}; }
+    int getOutputLatencyInSamples() override { return 0; }
+    int getInputLatencyInSamples() override { return 0; }
+
+private:
+    void run() override
+    {
+        const int numOut = std::max(1, outputs_.countNumberOfSetBits());
+        juce::AudioBuffer<float> buffer(numOut, bufferSize_);
+        const double blockMs = 1000.0 * bufferSize_ / sampleRate_;
+        double next = juce::Time::getMillisecondCounterHiRes();
+        while (!threadShouldExit()) {
+            buffer.clear();
+            {
+                const juce::ScopedLock sl(lock_);
+                if (callback_)
+                    callback_->audioDeviceIOCallbackWithContext(nullptr, 0, buffer.getArrayOfWritePointers(),
+                                                                numOut, bufferSize_, {});
+            }
+            next += blockMs;
+            const double now = juce::Time::getMillisecondCounterHiRes();
+            if (next > now)
+                juce::Thread::sleep(int(next - now));
+            else
+                next = now;   // fell behind (debugger, busy machine): no catch-up burst
+        }
+    }
+
+    juce::CriticalSection lock_;
+    juce::AudioIODeviceCallback* callback_ = nullptr;
+    double sampleRate_ = 48000.0;
+    int bufferSize_ = 512;
+    juce::BigInteger outputs_;
+    bool open_ = false;
+    std::atomic<bool> playing_ { false };
+};
+
+class VirtualAudioDeviceType final : public juce::AudioIODeviceType {
+public:
+    VirtualAudioDeviceType() : juce::AudioIODeviceType(VirtualAudioIODevice::kTypeName) {}
+    void scanForDevices() override {}
+    juce::StringArray getDeviceNames(bool wantInputNames) const override
+    {
+        return wantInputNames ? juce::StringArray() : juce::StringArray(VirtualAudioIODevice::kDeviceName);
+    }
+    int getDefaultDeviceIndex(bool) const override { return 0; }
+    int getIndexOfDevice(juce::AudioIODevice* d, bool asInput) const override
+    {
+        return d != nullptr && !asInput ? 0 : -1;
+    }
+    bool hasSeparateInputsAndOutputs() const override { return true; }
+    juce::AudioIODevice* createDevice(const juce::String& outputName, const juce::String&) override
+    {
+        if (outputName != VirtualAudioIODevice::kDeviceName) return nullptr;
+        return new VirtualAudioIODevice();
+    }
+};
+} // namespace
 
 std::vector<RegisteredTest>& registeredTests()
 {
@@ -84,9 +240,19 @@ bool TestHarness::init(QString* error)
     bridge_ = std::make_unique<JuceQtBridge>();
     bridge_->start();
 
-    // No setDefaultAudioDevice(): CI machines have no audio hardware, and
-    // offline rendering does not need a device.
-    audioEngine_ = std::make_unique<AudioEngine>();
+    // No setDefaultAudioDevice() and no system device types: only a virtual
+    // output (VirtualAudioIODevice), so no real device is ever opened, closed
+    // or reconfigured, the same on every machine (CI included). Tracktion's
+    // settings live in the temp folder, never in the user's Settings.xml.
+    audioEngine_ = std::make_unique<AudioEngine>(
+        std::make_unique<TempPropertyStorage>(QDir(tempDir_.path()).filePath(QStringLiteral("tracktion-settings"))),
+        std::make_unique<TestEngineBehaviour>());
+    {
+        auto& dm = audioEngine_->deviceManager();
+        dm.deviceManager.addAudioDeviceType(std::make_unique<VirtualAudioDeviceType>());
+        dm.initialise(0, 2);
+        dm.dispatchPendingUpdates();   // the wave devices, before any Edit exists
+    }
     editManager_ = std::make_unique<EditManager>(*audioEngine_);
     pluginScanner_ = std::make_unique<PluginScanner>(*audioEngine_);
     patternManager_ = std::make_unique<PatternManager>(*editManager_);

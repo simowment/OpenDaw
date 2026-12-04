@@ -1,8 +1,11 @@
 # OpenDaw integration tests
 
 `OpenDawTests` is one Qt Test executable that links `OpenDawCore` (engine, AI
-tools and agent API, no widgets). It starts the engine once, headless and
-without an audio device, then runs every test class in turn:
+tools and agent API, no widgets). It starts the engine once, headless, with
+no system audio device types at all: only a virtual output (a thread calling
+the audio callback at the real-time rate) and Tracktion's settings in the
+temporary folder, so no real device is ever opened or reconfigured and the
+user's `Settings.xml` is never written. Then it runs every test class in turn:
 
 | Class | What it covers |
 |---|---|
@@ -10,6 +13,10 @@ without an audio device, then runs every test class in turn:
 | `TestToolExecutor` | tools/list completeness, stable `track:`/`clip:` ids, `NOT_FOUND` / `INVALID_ARGUMENT` errors, MIDI clip round trip, `run_batch` (success, atomic rollback, non-batchable tools), undo/redo |
 | `TestMcpProtocol` | MCP over `CommandGateway` (initialize, notifications, ping, tools/list annotations, errors, JSON-RPC batches), `LocalApiServer` over a local socket (token auth, partial lines), and the `opendaw-mcp` stdio bridge when it was built |
 | `TestPatterns` | pattern tools: steps, placements as linked MIDI clips, regeneration, undo, deleting a placement clip, save/reload |
+| `TestPlaylistLanes` | playlist lanes: default lane = pattern index, `movePlacement` (all clips, one undo step), duplicate / make unique, save/reload, legacy clips, the lane tools; the playlist itself offscreen (`TimelineView`: one block per placement, hidden channel tracks, header alignment, drag / Ctrl+drag / double-click / Eraser on blocks) |
+| `TestPlaylistLaneSettings` | playlist lane settings (name, colour, mute, solo in `OpenDaw_PLAYLIST_LANES`): defaults, one undo step each, save/reload; mute/solo mute the placement clips and stay applied after pattern edits (regeneration) and block moves onto/off the lane; a clip leaving its placement drops the lane's mute (undo restores it without writing), pasted copies take their lane's mute in the paste step, freeze / unfreeze and lane mute keep their own clip mutes; insert / move / delete lanes (one undo step, settings follow); `set_playlist_lane` / `list_playlist_lanes` incl. validation errors; the lane header offscreen (name, colour, mute LED, solo, in-place rename with Enter / Esc, double-click) |
+| `TestPlayheadSeek` | moving the playhead in the playlist offscreen with real mouse events: ruler click / drag seeks (nothing lies over the ruler, the engine does not take it back), lane / block / clip-area clicks keep it working, a ruler click in Pattern mode switches to Song mode, the end-of-song stop only when playback runs across the end (not on a scrub or a short click across it while playing; still when the end moves behind the playhead), ruler and scene lined up after zoom / scroll |
+| `TestAudioDevices` | audio output handling over a fake device backend (no hardware): the device choice (saved device present / missing → system default → first available / other types, nothing available), the fallback never overwriting the preferred device, switching back when it returns, device lost / replaced by JUCE / erroring / stalled mid-session, a preferred device that will not open, engine off and Audio Settings open; the transport stopping on device loss and Play being refused without a device; Tracktion's playback re-attached after a switch; `get_transport_state` `audio_device`; no autosave while recovery is unresolved nor of an untouched Untitled project |
 | `TestRenderAnalysis` | `AudioFileAnalyzer` on synthesized WAVs (sine, silence, clipped square, inverted stereo), `render_region`, `export_stems` |
 | `TestPluginScanner` | crash isolation through the `OpenDawPluginScanner` helper, blacklist persistence, a full scan |
 

@@ -39,6 +39,9 @@ public:
     // Display index of the track row at a scene y (rows can include take and
     // automation lanes, so this is not y / track height).
     void setTrackAtYFunc(std::function<int(double)> func) { trackAtYFunc_ = std::move(func); }
+    // The track of a display row index (the timeline may hide some tracks,
+    // so rows are not getAudioTracksInDisplayOrder() indices).
+    void setTrackForIndexFunc(std::function<te::AudioTrack*(int)> func) { trackForIndexFunc_ = std::move(func); }
     void setLinkedChannelCount(int count) { linkedChannelCount_ = count; }
     int linkedChannelCount() const { return linkedChannelCount_; }
     void updateGeometry(double pixelsPerBeat, double trackHeight, double scrollY);
@@ -121,6 +124,8 @@ private:
     std::function<void()> requestRefresh_;
     std::function<double(int)> trackYOffsetFunc_;
     std::function<int(double)> trackAtYFunc_;
+    std::function<te::AudioTrack*(int)> trackForIndexFunc_;
+    te::AudioTrack* trackForIndex(int index) const;
 };
 
 } // namespace OpenDaw

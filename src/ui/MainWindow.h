@@ -82,6 +82,10 @@ private:
     void dropStaleEditorClips();
     void updateWindowTitle();
     void updateStatusBar();
+    // The audio device label, the transport's "No audio" warning and (with
+    // `announce`) a status-bar message, from AudioDeviceController's status.
+    void updateAudioDeviceStatus(bool announce);
+    void openAudioSettings();
     void createMenus();
     void createToolBar();
     void createDocks();
@@ -178,6 +182,7 @@ private:
     QLabel* bufferLabel_              = nullptr;
     QLabel* cpuLabel_                 = nullptr;
     QLabel* agentApiLabel_            = nullptr;
+    QLabel* audioDeviceLabel_         = nullptr;
     QTimer* statusBarTimer_           = nullptr;
     int scanFailures_                 = 0;     // plugins that failed in the running scan
     bool surgeScanRunning_            = false;

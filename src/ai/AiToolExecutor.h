@@ -100,6 +100,8 @@ private:
     AiToolResult trackNotFound(const QString& toolUseId, const QJsonValue& ref,
                                const QString& field = QStringLiteral("track")) const;
     AiToolResult effectNotFound(const QString& toolUseId, const QJsonValue& ref) const;
+    // get_transport_state's audio_device object.
+    QJsonObject audioDeviceJson() const;
 
     using Handler = AiToolHandler;
     QMap<QString, Handler> handlers_;      // built-in handlers, filled by registerHandlers()

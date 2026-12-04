@@ -532,6 +532,19 @@ void ChannelRackView::showChannelMenu(te::EditItemID trackId, const QPoint& glob
     }
     if (dynamic_cast<te::ExternalPlugin*>(mgr->getTrackInstrument(track)))
         menu.addAction("Open plugin &window", this, [this, trackId]() { openPluginWindow(trackId); });
+    if (patterns_ && !patterns_->channelSamplePath(trackId).isEmpty()) {
+        auto* chop = menu.addAction("C&hop sample (note length cuts it)");
+        chop->setCheckable(true);
+        chop->setChecked(patterns_->channelPlayback(trackId) == PatternManager::SamplePlayback::Chop);
+        chop->setToolTip("Off: every note plays the whole sample (one-shot). On: the note length cuts the "
+                         "sample, for chopped rolls and stutters.");
+        QPointer<ChannelRackView> self(this);
+        connect(chop, &QAction::toggled, this, [self, trackId](bool on) {
+            if (self && self->patterns_)
+                self->patterns_->setChannelPlayback(trackId, on ? PatternManager::SamplePlayback::Chop
+                                                                : PatternManager::SamplePlayback::OneShot);
+        });
+    }
     menu.addAction("&Piano roll", this, [this, trackId]() {
         QTimer::singleShot(0, this, [this, trackId]() { openPianoRoll(trackId); });
     });

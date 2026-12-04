@@ -38,6 +38,10 @@ public:
 
     PatternSelector* patternSelector() const { return patternSelector_; }
 
+    // The "No audio" warning next to Record: shown with `message` as its
+    // tooltip, hidden when empty.
+    void setAudioWarning(const QString& message);
+
     static constexpr int kBarHeight = 42;
 
 public slots:
@@ -52,6 +56,8 @@ public slots:
 signals:
     void snapModeRequested(int mode);
     void loopToggled(bool enabled);
+    void statusMessage(const QString& text, int timeoutMs);
+    void audioSettingsRequested();
 
 private slots:
     void onPlay();
@@ -78,6 +84,8 @@ private:
     bool patternModeActive() const;   // Pattern mode with a current pattern
     bool patternPlaying() const;
     void stopSongTransport();
+    // Play / Record with no running audio device: shows why and returns true.
+    bool refuseIfNoAudio();
 
     EditManager* editMgr_;
     PatternManager* patterns_ = nullptr;
@@ -96,6 +104,7 @@ private:
     QComboBox*   countInCombo_;
     QPushButton* panicBtn_;
     QPushButton* engineBtn_;
+    QToolButton* audioWarningBtn_ = nullptr;
     QLabel*      positionLabel_;
     QLabel*      beatLabel_;
     QDoubleSpinBox* bpmSpin_;
